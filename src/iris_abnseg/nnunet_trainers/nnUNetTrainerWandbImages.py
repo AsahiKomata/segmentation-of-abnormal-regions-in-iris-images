@@ -1,0 +1,137 @@
+"""nnU-Net v2 trainer that logs validation predictions to W&B during training.
+
+Every ``log_images_every`` epochs (and after the first and last epoch) a fixed set of
+validation cases is predicted with the current weights and logged to the run of nnU-Net's
+built-in W&B logger (``nnUNet_wandb_enabled=1``) as ``progress/images``: the input with
+toggleable ground-truth / prediction masks, the per-image Dice in the caption. The same
+cases are used every time, so the panel's step slider shows how predictions evolve.
+
+nnU-Net only finds trainers inside its own package, so copy this file into
+``nnunetv2/training/nnUNetTrainer/variants/`` (the Colab notebook does this) and train with
+e.g. ``-tr nnUNetTrainerWandbImages_100epochs``.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+
+from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+
+
+class nnUNetTrainerWandbImages(nnUNetTrainer):
+    log_images_every = 10
+    n_lesion_cases = 6
+    n_healthy_cases = 2
+
+    def __init__(self, plans: dict, configuration: str, fold: int, dataset_json: dict,
+                 device: torch.device = torch.device("cuda")):
+        super().__init__(plans, configuration, fold, dataset_json, device)
+        self._vis_cases = None  # list of (case, image CHW float32, label HW uint8)
+
+    # ------------------------------------------------------------------ helpers
+    def _wandb_logger(self):
+        for lg in getattr(self.logger, "loggers", []):
+            if hasattr(lg, "run"):
+                return lg
+        return None
+
+    def _pick_vis_cases(self):
+        _, val_keys = self.do_split()
+        ds = self.dataset_class(self.preprocessed_dataset_folder, sorted(val_keys))
+        lesion, healthy = [], []
+        for key in sorted(val_keys):
+            data, seg, _, _ = ds.load_case(key)
+            img = np.asarray(data[:, 0], dtype=np.float32)        # (C, H, W); 2D cases have z=1
+            lab = (np.asarray(seg[0, 0]) > 0).astype(np.uint8)    # -1 (outside nonzero) -> 0
+            (lesion if lab.any() else healthy).append((key, img, lab))
+
+        def spread(items, n):  # evenly spaced picks, deterministic
+            if len(items) <= n:
+                return items
+            idx = np.linspace(0, len(items) - 1, n).round().astype(int)
+            return [items[i] for i in idx]
+
+        return spread(lesion, self.n_lesion_cases) + spread(healthy, self.n_healthy_cases)
+
+    def _divisor(self) -> int:
+        try:
+            strides = self.configuration_manager.network_arch_init_kwargs["strides"]
+            return int(np.prod([s[-1] if isinstance(s, (list, tuple)) else s for s in strides]))
+        except Exception:
+            return 64
+
+    @torch.no_grad()
+    def _predict(self, img: np.ndarray) -> np.ndarray:
+        _, h, w = img.shape
+        d = self._divisor()
+        ph, pw = (-h) % d, (-w) % d
+        x = torch.from_numpy(img)[None].to(self.device)
+        x = torch.nn.functional.pad(x, (0, pw, 0, ph))
+        net = self.network
+        was_training = net.training
+        net.eval()
+        try:
+            with torch.autocast(self.device.type, enabled=self.device.type == "cuda"):
+                out = net(x)
+        finally:
+            net.train(was_training)
+        if isinstance(out, (list, tuple)):  # deep supervision: full resolution first
+            out = out[0]
+        return out[0, :, :h, :w].float().argmax(0).cpu().numpy().astype(np.uint8)
+
+    def _log_images(self):
+        lg = self._wandb_logger()
+        if lg is None or self.local_rank != 0:
+            return
+        step = self.current_epoch
+        if getattr(lg, "resume", False) and step < getattr(lg, "wandb_init_step", 0):
+            return
+        import wandb
+
+        if self._vis_cases is None:
+            self._vis_cases = self._pick_vis_cases()
+        labels = {0: "background", 1: "abnormal"}
+        images, dices = [], []
+        for case, img, lab in self._vis_cases:
+            pred = self._predict(img)
+            inter, s = int((pred & lab).sum()), int(pred.sum() + lab.sum())
+            dice = 2 * inter / s if s else 1.0
+            if lab.any():
+                dices.append(dice)
+            v = img[0]
+            lo, hi = np.percentile(v, 1), np.percentile(v, 99)
+            disp = (np.clip((v - lo) / (hi - lo + 1e-8), 0, 1) * 255).astype(np.uint8)
+            kind = "lesion" if lab.any() else "healthy"
+            images.append(wandb.Image(
+                disp, caption=f"{case} | {kind} | dice {dice:.3f} | pred {int(pred.sum())} px",
+                masks={"ground_truth": {"mask_data": lab, "class_labels": labels},
+                       "prediction": {"mask_data": pred, "class_labels": labels}}))
+        log = {"progress/images": images}
+        if dices:
+            log["progress/vis_lesion_dice_mean"] = float(np.mean(dices))
+        lg.run.log(log, step=step)
+
+    # -------------------------------------------------------------------- hooks
+    def on_epoch_end(self):
+        e = self.current_epoch
+        if e == 0 or (e + 1) % self.log_images_every == 0 or e == self.num_epochs - 1:
+            try:
+                self._log_images()
+            except Exception as ex:  # never let visualisation break training
+                self.print_to_log_file(f"W&B image logging failed: {ex!r}")
+        super().on_epoch_end()
+
+
+class nnUNetTrainerWandbImages_100epochs(nnUNetTrainerWandbImages):
+    def __init__(self, plans: dict, configuration: str, fold: int, dataset_json: dict,
+                 device: torch.device = torch.device("cuda")):
+        super().__init__(plans, configuration, fold, dataset_json, device)
+        self.num_epochs = 100
+
+
+class nnUNetTrainerWandbImages_50epochs(nnUNetTrainerWandbImages):
+    def __init__(self, plans: dict, configuration: str, fold: int, dataset_json: dict,
+                 device: torch.device = torch.device("cuda")):
+        super().__init__(plans, configuration, fold, dataset_json, device)
+        self.num_epochs = 50
