@@ -1,0 +1,27 @@
+# --- Data and weights never go into git (dataset license / size) ---
+data/*
+!data/README.md
+weights/*
+!weights/README.md
+outputs/
+*.caffemodel
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.npy
+*.npz
+*.nii.gz
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.ipynb_checkpoints/
+
+# --- OS / editor ---
+.DS_Store
+.vscode/
+.idea/
