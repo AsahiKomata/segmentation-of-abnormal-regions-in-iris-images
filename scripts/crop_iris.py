@@ -65,6 +65,9 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--size", type=int, default=512)
     ap.add_argument("--margin", type=int, default=10, help="pixels kept around the limbus circle")
+    ap.add_argument("--half", type=int, default=0,
+                    help="fixed half-size of the copied square for every image (0 = radius + margin); "
+                         "a fixed value keeps crops independent of limbus-fit errors")
     ap.add_argument("--full-context", action="store_true", help="fill the whole canvas from the image")
     args = ap.parse_args()
 
@@ -79,7 +82,12 @@ def main() -> None:
             stem = row["stem"]
             cx, cy = int(round(float(row["cx"]))), int(round(float(row["cy"])))
             r = max(float(row["rx"]), float(row["ry"]))
-            half = args.size // 2 if args.full_context else int(np.ceil(r + args.margin))
+            if args.full_context:
+                half = args.size // 2
+            elif args.half > 0:
+                half = args.half
+            else:
+                half = int(np.ceil(r + args.margin))
             scale = min(1.0, args.size / (2 * half))
             for name, folder in srcs.items():
                 path = next((p for p in Path(folder).glob(stem + ".*")), None)

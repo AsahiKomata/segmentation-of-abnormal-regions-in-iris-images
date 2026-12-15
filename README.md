@@ -58,17 +58,21 @@ exactly (max |diff| = 0 on the 0–255 scale) and the binary `mask` has IoU = 1.
 python scripts/make_iris_roi.py --pred outputs/irisparsenet_casia/scale_1 \
   --images data/iris_tissue/images --gt data/iris_tissue/masks --out outputs/iris_roi
 
-# 512x512 crops around the limbus, zero padded (crop_params.csv maps back)
-python scripts/crop_iris.py --limbus outputs/iris_roi/limbus.csv \
+# 512x512 crops (fixed +-160 px around the limbus centre), zero padded; crop_params.csv maps back
+python scripts/crop_iris.py --limbus outputs/iris_roi/limbus.csv --half 160 \
   --src image=data/iris_tissue/images --src mask=data/iris_tissue/masks \
-  --src roi=outputs/iris_roi/roi --out outputs/crop512
+  --src roi=outputs/iris_roi/roi --out outputs/crop512_tissue
+# healthy eyes: same pipeline, no mask/ -> empty labels
+python scripts/crop_iris.py --limbus outputs/iris_roi_healthy/limbus.csv --half 160 \
+  --src image=data/healthy --src roi=outputs/iris_roi_healthy/roi --out outputs/crop512_healthy
 
 # nnU-Net v2 raw dataset + subject-wise splits_final.json
 export nnUNet_raw=$PWD/nnunet/raw nnUNet_preprocessed=$PWD/nnunet/preprocessed nnUNet_results=$PWD/nnunet/results
-python scripts/to_nnunet.py --crops outputs/crop512 --id 1 --name IrisTissue \
-  --raw $nnUNet_raw --preprocessed $nnUNet_preprocessed --folds 5
-nnUNetv2_plan_and_preprocess -d 1 -c 2d --verify_dataset_integrity
-nnUNetv2_train 1 2d 0 -tr nnUNetTrainer_100epochs   # fold 0; GPU recommended
+# subject-wise folds, lesion subjects spread first
+python scripts/to_nnunet.py --crops outputs/crop512_tissue --crops outputs/crop512_healthy \
+  --id 2 --name IrisTissueHealthy --raw $nnUNet_raw --preprocessed $nnUNet_preprocessed --folds 5
+nnUNetv2_plan_and_preprocess -d 2 -c 2d --verify_dataset_integrity
+nnUNetv2_train 2 2d 0 -tr nnUNetTrainer_100epochs -device mps   # fold 0 (cuda on a GPU box)
 ```
 
 `nnunet/` (data) is git-ignored.

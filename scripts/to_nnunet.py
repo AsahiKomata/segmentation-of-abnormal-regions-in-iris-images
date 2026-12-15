@@ -15,7 +15,8 @@ Case names: subject ID is the leading digits of the file stem (``0045left__...``
 
 Example:
     export nnUNet_raw=$PWD/nnunet/raw nnUNet_preprocessed=$PWD/nnunet/preprocessed
-    python scripts/to_nnunet.py --crops outputs/crop512_tissue --id 1 --name IrisTissue \
+    python scripts/to_nnunet.py --crops outputs/crop512_tissue --crops outputs/crop512_healthy \
+        --id 2 --name IrisTissueHealthy \
         --raw $nnUNet_raw --preprocessed $nnUNet_preprocessed --folds 5
 """
 
@@ -40,15 +41,23 @@ def safe_case(stem: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", stem).strip("_")
 
 
-def group_kfold(cases: list[str], groups: dict[str, str], k: int) -> list[dict]:
-    """Deterministic GroupKFold: assign subjects (largest first) to the smallest fold."""
+def group_kfold(cases: list[str], groups: dict[str, str], k: int, positive: set[str] | None = None) -> list[dict]:
+    """Deterministic stratified GroupKFold on subjects.
+
+    Subjects with any lesion case are spread first (each to the fold with the fewest lesion
+    cases), then lesion-free subjects fill the folds with the fewest cases. All cases of one
+    subject (both eyes, healthy or not) always stay in the same fold."""
+    positive = positive or set()
     by_subj: dict[str, list[str]] = defaultdict(list)
     for c in cases:
         by_subj[groups[c]].append(c)
     k = min(k, len(by_subj))
     folds: list[list[str]] = [[] for _ in range(k)]
-    for subj in sorted(by_subj, key=lambda s: (-len(by_subj[s]), s)):
-        min(folds, key=len).extend(sorted(by_subj[subj]))
+    n_pos = lambda f: sum(c in positive for c in f)
+    has_pos = lambda s: any(c in positive for c in by_subj[s])
+    for subj in sorted(by_subj, key=lambda s: (not has_pos(s), -len(by_subj[s]), s)):
+        key = (lambda i: (n_pos(folds[i]), len(folds[i]))) if has_pos(subj) else (lambda i: len(folds[i]))
+        folds[min(range(k), key=key)].extend(sorted(by_subj[subj]))
     splits = []
     for i in range(k):
         val = sorted(folds[i])
@@ -59,7 +68,9 @@ def group_kfold(cases: list[str], groups: dict[str, str], k: int) -> list[dict]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--crops", required=True, help="output folder of crop_iris.py (image/, mask/, roi/)")
+    ap.add_argument("--crops", required=True, action="append",
+                    help="output folder of crop_iris.py (image/, mask/, roi/); repeat to merge sets. "
+                         "A set without mask/ (e.g. healthy eyes) gets empty labels")
     ap.add_argument("--raw", required=True, help="nnUNet_raw folder")
     ap.add_argument("--preprocessed", help="nnUNet_preprocessed folder (to write splits_final.json)")
     ap.add_argument("--id", type=int, required=True)
@@ -68,16 +79,18 @@ def main() -> None:
     ap.add_argument("--folds", type=int, default=5)
     args = ap.parse_args()
 
-    crops = Path(args.crops)
     ds = f"Dataset{args.id:03d}_{args.name}"
     out = Path(args.raw) / ds
     (out / "imagesTr").mkdir(parents=True, exist_ok=True)
     (out / "labelsTr").mkdir(parents=True, exist_ok=True)
 
-    cases, groups, n_pos = [], {}, 0
-    for img_p in sorted((crops / "image").glob("*.png")):
+    cases, groups, positive = [], {}, set()
+    img_paths = [(Path(c), p) for c in args.crops for p in sorted((Path(c) / "image").glob("*.png"))]
+    for crops, img_p in img_paths:
         stem = img_p.stem
         case = safe_case(stem)
+        if case in groups:
+            raise SystemExit(f"duplicate case {case} (in {crops})")
         img = cv2.imread(str(img_p), cv2.IMREAD_GRAYSCALE)
         mask_p = crops / "mask" / f"{stem}.png"
         lab = (cv2.imread(str(mask_p), cv2.IMREAD_GRAYSCALE) > 0).astype(np.uint8) if mask_p.exists() \
@@ -89,7 +102,8 @@ def main() -> None:
         cv2.imwrite(str(out / "labelsTr" / f"{case}.png"), lab)
         cases.append(case)
         groups[case] = subject_of(stem)
-        n_pos += int(lab.any())
+        if lab.any():
+            positive.add(case)
 
     channels = {"0": "NIR"}
     if args.roi_channel:
@@ -106,16 +120,18 @@ def main() -> None:
     (out / "dataset.json").write_text(json.dumps(dataset_json, indent=2))
     (out / "case_subjects.json").write_text(json.dumps(groups, indent=2))
 
-    splits = group_kfold(cases, groups, args.folds)
+    splits = group_kfold(cases, groups, args.folds, positive)
     if args.preprocessed:
         pre = Path(args.preprocessed) / ds
         pre.mkdir(parents=True, exist_ok=True)
         (pre / "splits_final.json").write_text(json.dumps(splits, indent=2))
     subjects = sorted(set(groups.values()))
-    print(f"{ds}: {len(cases)} cases ({n_pos} with lesions), {len(subjects)} subjects -> {out}")
+    print(f"{ds}: {len(cases)} cases ({len(positive)} with lesions), {len(subjects)} subjects -> {out}")
     for i, s in enumerate(splits):
         vs = sorted({groups[c] for c in s["val"]})
-        print(f"  fold {i}: val {len(s['val']):3d} cases, subjects {vs}")
+        vp = sorted({groups[c] for c in s["val"] if c in positive})
+        npos = sum(c in positive for c in s["val"])
+        print(f"  fold {i}: val {len(s['val']):3d} cases ({npos} lesion), {len(vs)} subjects, lesion subjects {vp}")
 
 
 if __name__ == "__main__":
