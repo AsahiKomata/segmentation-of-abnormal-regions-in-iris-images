@@ -13,6 +13,8 @@ e.g. ``-tr nnUNetTrainerWandbImages_100epochs``.
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import torch
 
@@ -28,8 +30,29 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
                  device: torch.device = torch.device("cuda")):
         super().__init__(plans, configuration, fold, dataset_json, device)
         self._vis_cases = None  # list of (case, image CHW float32, label HW uint8)
+        self._name_wandb_run()
 
     # ------------------------------------------------------------------ helpers
+    def _name_wandb_run(self):
+        """Prefix W&B's auto-generated run name with the fold (``fold0-twilight-night-16``),
+        tag it, and save its id/name/url to ``wandb_run.json`` in the fold folder so that
+        later evaluation can log into the same run. Resumed runs keep their name."""
+        lg = self._wandb_logger()
+        if lg is None or self.local_rank != 0:
+            return
+        run = lg.run
+        prefix = f"fold{self.fold}-"
+        auto = run.name or run.id
+        if not auto.startswith(prefix):
+            run.name = prefix + auto
+        run.tags = tuple(sorted(set(run.tags or ()) | {f"fold{self.fold}", self.__class__.__name__}))
+        run.config.update({"fold": self.fold, "trainer": self.__class__.__name__}, allow_val_change=True)
+        info = {"id": run.id, "name": run.name, "project": run.project, "entity": run.entity,
+                "url": getattr(run, "url", None)}
+        with open(f"{self.output_folder}/wandb_run.json", "w") as f:
+            json.dump(info, f, indent=2)
+        self.print_to_log_file(f"W&B run: {run.name} ({info['url']})")
+
     def _wandb_logger(self):
         for lg in getattr(self.logger, "loggers", []):
             if hasattr(lg, "run"):
