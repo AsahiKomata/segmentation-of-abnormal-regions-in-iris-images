@@ -3,7 +3,9 @@
 Every ``log_images_every`` epochs (and after the first and last epoch) a fixed set of
 validation cases is predicted with the current weights and logged to the run of nnU-Net's
 built-in W&B logger (``nnUNet_wandb_enabled=1``) as ``progress/images``: the input with
-toggleable ground-truth / prediction masks, the per-image Dice in the caption. The same
+toggleable ground-truth / prediction masks, the per-image Dice in the caption, and as
+``progress/overlay`` with fixed colours (red = GT only / missed, blue = prediction only / false
+positive, green = overlap / hit). The same
 cases are used every time, so the panel's step slider shows how predictions evolve.
 
 nnU-Net only finds trainers inside its own package, so copy this file into
@@ -24,6 +26,21 @@ import numpy as np
 import torch
 
 from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+
+
+# overlay colours (RGB): ground truth only = missed (red), prediction only = false positive
+# (blue), both = hit (green)
+OVERLAY_COLORS = {"fn": (255, 0, 0), "fp": (0, 0, 255), "tp": (0, 255, 0)}
+
+
+def overlay_rgb(gray: np.ndarray, gt: np.ndarray, pred: np.ndarray, alpha: float = 0.5) -> np.ndarray:
+    """Alpha-blend GT/prediction on a grayscale image: red = GT only (FN), blue = prediction
+    only (FP), green = both (TP). Returns HxWx3 uint8 RGB."""
+    rgb = np.repeat(gray[..., None], 3, axis=2).astype(np.float32)
+    gt, pred = gt.astype(bool), pred.astype(bool)
+    for key, m in (("fn", gt & ~pred), ("fp", pred & ~gt), ("tp", gt & pred)):
+        rgb[m] = (1 - alpha) * rgb[m] + alpha * np.array(OVERLAY_COLORS[key], np.float32)
+    return rgb.clip(0, 255).astype(np.uint8)
 
 
 class nnUNetTrainerWandbImages(nnUNetTrainer):
@@ -154,24 +171,32 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
         if self._vis_cases is None:
             self._vis_cases = self._pick_vis_cases()
         labels = {0: "background", 1: "abnormal"}
-        images, dices = [], []
+        images, overlays, dices, recalls, precisions = [], [], [], [], []
         for case, img, lab in self._vis_cases:
             pred = self._predict(img)
-            inter, s = int((pred & lab).sum()), int(pred.sum() + lab.sum())
-            dice = 2 * inter / s if s else 1.0
+            tp, fp, fn = int((pred & lab).sum()), int((pred & ~lab.astype(bool)).sum()), int((~pred.astype(bool) & lab).sum())
+            dice = 2 * tp / (2 * tp + fp + fn) if (tp + fp + fn) else 1.0
             if lab.any():
                 dices.append(dice)
+                recalls.append(tp / (tp + fn))
+                if tp + fp:
+                    precisions.append(tp / (tp + fp))
             v = img[0]
             lo, hi = np.percentile(v, 1), np.percentile(v, 99)
             disp = (np.clip((v - lo) / (hi - lo + 1e-8), 0, 1) * 255).astype(np.uint8)
             kind = "lesion" if lab.any() else "healthy"
+            cap = f"{case} | {kind} | dice {dice:.3f} | TP {tp} FP {fp} FN {fn} px"
             images.append(wandb.Image(
-                disp, caption=f"{case} | {kind} | dice {dice:.3f} | pred {int(pred.sum())} px",
+                disp, caption=cap,
                 masks={"ground_truth": {"mask_data": lab, "class_labels": labels},
                        "prediction": {"mask_data": pred, "class_labels": labels}}))
-        log = {"progress/images": images}
+            overlays.append(wandb.Image(overlay_rgb(disp, lab, pred), caption=cap))
+        log = {"progress/images": images, "progress/overlay": overlays}
         if dices:
             log["progress/vis_lesion_dice_mean"] = float(np.mean(dices))
+            log["progress/vis_lesion_recall_mean"] = float(np.mean(recalls))
+        if precisions:
+            log["progress/vis_lesion_precision_mean"] = float(np.mean(precisions))
         lg.run.log(log, step=step)
 
     # -------------------------------------------------------------------- hooks
