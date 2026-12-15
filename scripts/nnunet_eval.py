@@ -5,6 +5,8 @@ for running on a server. Paths come from the nnUNet_raw / nnUNet_results environ
 
     python scripts/nnunet_eval.py --folds 0 1            # evaluation + threshold sweep, logged to W&B
     python scripts/nnunet_eval.py --folds 0 1 --no-wandb # print only
+    python scripts/nnunet_eval.py --trainer nnUNetTrainerWandbImages_100epochs \
+        nnUNetTrainerWandbImagesTversky_100epochs          # several settings + comparison table
 
 Evaluation (per fold and pooled over folds): lesion Dice / recall / precision pooled over lesion
 pixels, healthy false-positive rate, and lesion-level detection: each connected GT region counts
@@ -13,6 +15,11 @@ training run (wandb_run.json written by nnUNetTrainerWandbImages).
 
 Threshold sweep: reads validation/*.npz (needs training with --npz). The leave-one-fold-out line
 picks each fold's threshold on the other folds only, so it is the honest estimate.
+
+With several --trainer values, a comparison of the settings (per-fold Dice, mean over folds,
+pooled metrics, lesion regions found) is printed and logged to W&B as ``compare-<settings>``.
+Runs are named by setting (``tversky-100ep-fold0-...``, ``baseline-100ep-cv-summary``); training
+runs named by older versions get the setting prefix when evaluated.
 """
 import argparse
 import glob
@@ -25,6 +32,19 @@ import numpy as np
 THRESHOLDS = [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7]
 MAX_IMAGES = 32  # healthy false-positive images shown per fold (worst first)
 VIEW = 320  # centre crop shown in W&B (crop_iris.py --half 160 -> 320x320 of real image)
+
+
+def setting_label(trainer_name):
+    """same as in nnUNetTrainerWandbImages.py: baseline-100ep, tversky-100ep, tversky-fg66-1000ep, ..."""
+    prefix = "nnUNetTrainerWandbImages"
+    if not trainer_name.startswith(prefix):
+        return trainer_name
+    rest, epochs = trainer_name[len(prefix):], "1000"
+    if rest.endswith("epochs") and "_" in rest:
+        rest, ep = rest.rsplit("_", 1)
+        epochs = ep[:-len("epochs")]
+    parts = [p for p in ("Tversky", "FG66") if p in rest]
+    return "-".join([p.lower() for p in parts] or ["baseline"]) + f"-{epochs}ep"
 
 
 def overlay_rgb(gray, gt, pred, alpha=0.5):
@@ -101,9 +121,13 @@ def log_fold(wandb, args, base, fold, m, rows):
         info = json.load(open(info_p))
         run = wandb.init(project=info["project"], entity=info["entity"] or None, id=info["id"], resume="must",
                          reinit="finish_previous")
+        if not run.name.startswith(f"{args.label}-"):  # runs named by older trainer versions
+            run.name = f"{args.label}-{run.name}"
+        run.config.update({"setting": args.label}, allow_val_change=True)
     else:
         run = wandb.init(project=args.project, entity=args.entity or None, group=args.group,
-                         name=f"fold{fold}-eval", job_type="eval", reinit="finish_previous")
+                         name=f"{args.label}-fold{fold}-eval", job_type="eval", reinit="finish_previous",
+                         config={"setting": args.label, "trainer": args.trainer})
     labels = {0: "background", 1: "abnormal"}
 
     def wimg(r, overlay=False):
@@ -137,7 +161,7 @@ def run_eval(args, base, raw, wandb):
     subjects = json.load(open(f"{raw}/case_subjects.json"))
     all_tp = all_fp = all_fn = 0
     summary = []
-    print("== evaluation (threshold 0.5, nnU-Net's own predictions)")
+    print(f"== evaluation of {args.label} (threshold 0.5, nnU-Net's own predictions)")
     for fold in args.folds:
         if not glob.glob(f"{base}/fold_{fold}/validation/*.png"):
             print("fold", fold, "has no validation predictions yet")
@@ -149,7 +173,7 @@ def run_eval(args, base, raw, wandb):
         if wandb:
             log_fold(wandb, args, base, fold, m, rows)
     if not summary:
-        return
+        return None
     pooled = ratio(2 * all_tp, 2 * all_tp + all_fp + all_fn)
     fp_rate = float(np.average([m["healthy_fp_rate"] for m in summary], weights=[m["n_healthy"] for m in summary]))
     recall, precision = ratio(all_tp, all_tp + all_fn), ratio(all_tp, all_tp + all_fp)
@@ -164,13 +188,19 @@ def run_eval(args, base, raw, wandb):
     if wandb:
         import pandas as pd
         run = wandb.init(project=args.project, entity=args.entity or None, group=args.group,
-                         name=f"cv-summary-folds{folds}", job_type="eval", reinit="finish_previous")
+                         name=f"{args.label}-cv-summary-folds{folds}", job_type="eval", reinit="finish_previous",
+                         config={"setting": args.label, "trainer": args.trainer, "folds": folds})
         run.log({"cv/lesion_dice_pooled": pooled, "cv/lesion_recall_pooled": recall,
                  "cv/lesion_precision_pooled": precision, "cv/healthy_fp_rate": fp_rate,
                  "cv/region_detect_rate": detect, "cv/fp_regions_per_image": fp_reg,
                  "cv/per_fold": wandb.Table(dataframe=pd.DataFrame(summary))})
         print(f"  cv summary -> {run.url}")
         run.finish()
+    return dict(setting=args.label, folds=folds, per_fold=summary, dice_pooled=pooled,
+                dice_fold_mean=float(np.mean([m["lesion_dice_pooled"] for m in summary])),
+                recall=recall, precision=precision, region_detect_rate=detect,
+                regions=f"{obj['found_regions']}/{obj['gt_regions']}", fp_regions_per_image=fp_reg,
+                healthy_fp_rate=fp_rate)
 
 
 def fold_counts(base, raw, fold):
@@ -206,7 +236,7 @@ def add(cs):
 def run_sweep(args, base, raw, wandb):
     per_fold = {f: fold_counts(base, raw, f) for f in args.folds
                 if glob.glob(f"{base}/fold_{f}/validation/*.npz")}
-    print("\n== threshold sweep")
+    print(f"\n== threshold sweep of {args.label}")
     if not per_fold:
         print("no validation probabilities (*.npz) yet: train with --npz")
         return
@@ -235,8 +265,9 @@ def run_sweep(args, base, raw, wandb):
 
     if wandb:
         run = wandb.init(project=args.project, entity=args.entity or None, group=args.group,
-                         name=f"threshold-sweep-folds{''.join(map(str, per_fold))}", job_type="eval",
-                         reinit="finish_previous")
+                         name=f"{args.label}-threshold-sweep-folds{''.join(map(str, per_fold))}",
+                         job_type="eval", reinit="finish_previous",
+                         config={"setting": args.label, "trainer": args.trainer})
         cols = ["threshold", "dice", "recall", "precision", "healthy_fp_rate", "healthy_fp_px_mean"]
         table = wandb.Table(columns=cols, data=[[r[k] for k in cols] for r in rows])
         log = {"sweep/table": table,
@@ -252,10 +283,47 @@ def run_sweep(args, base, raw, wandb):
         run.finish()
 
 
+def compare(results, args, wandb):
+    """print and log a side-by-side table of the evaluated settings"""
+    folds = sorted({m["fold"] for r in results for m in r["per_fold"]})
+    head = f"{'setting':22s}" + "".join(f" f{f:<5d}" for f in folds)
+    print("\n== comparison (lesion Dice per fold at threshold 0.5)")
+    print(head + "   mean  pooled  recall  prec  regions found     healthyFP")
+    for r in results:
+        by = {m["fold"]: m["lesion_dice_pooled"] for m in r["per_fold"]}
+        cells = "".join(f" {by[f]:6.3f}" if f in by else "      -" for f in folds)
+        print(f"{r['setting']:22s}{cells} {r['dice_fold_mean']:6.3f} {r['dice_pooled']:7.3f} {r['recall']:7.3f}"
+              f" {r['precision']:5.3f} {r['regions']:>8s} ({r['region_detect_rate']:.3f}) {r['healthy_fp_rate']:9.3f}")
+    if any(r["folds"] != results[0]["folds"] for r in results):
+        print("note: settings were evaluated on different folds; compare only matching folds")
+    if not wandb:
+        return
+    cols = ["setting", "folds", "dice_fold_mean", "dice_pooled", "recall", "precision", "region_detect_rate",
+            "regions", "fp_regions_per_image", "healthy_fp_rate"] + [f"dice_fold{f}" for f in folds]
+    data = []
+    for r in results:
+        by = {m["fold"]: m["lesion_dice_pooled"] for m in r["per_fold"]}
+        data.append([r[c] for c in cols[:10]] + [by.get(f, float("nan")) for f in folds])
+    labels = [r["setting"] for r in results]
+    run = wandb.init(project=args.project, entity=args.entity or None, group="compare",
+                     name="compare-" + "-vs-".join(labels), job_type="compare", reinit="finish_previous",
+                     config={"settings": labels})
+    table = wandb.Table(columns=cols, data=data)
+    log = {"compare/table": table}
+    for key, title in (("dice_fold_mean", "lesion Dice, mean over folds"), ("dice_pooled", "lesion Dice, pooled"),
+                       ("recall", "lesion recall, pooled"), ("region_detect_rate", "lesion regions found"),
+                       ("healthy_fp_rate", "healthy images with false positives")):
+        log[f"compare/{key}"] = wandb.plot.bar(table, "setting", key, title=title)
+    run.log(log)
+    print(f"  comparison -> {run.url}")
+    run.finish()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default="Dataset002_IrisTissueHealthy")
-    ap.add_argument("--trainer", default="nnUNetTrainerWandbImages_100epochs")
+    ap.add_argument("--trainer", nargs="+", default=["nnUNetTrainerWandbImages_100epochs"],
+                    help="one or more trainers; with several, a comparison table is added")
     ap.add_argument("--plans", default="nnUNetPlans")
     ap.add_argument("--configuration", default="2d")
     ap.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
@@ -265,19 +333,28 @@ def main():
     ap.add_argument("--entity", default=os.environ.get("WANDB_ENTITY", ""))
     ap.add_argument("--group", default=None, help="W&B group for eval runs (default nnunet-2d-<trainer>)")
     args = ap.parse_args()
-    args.group = args.group or f"nnunet-{args.configuration}-{args.trainer}"
+    trainers, group = args.trainer, args.group
 
     raw = os.path.join(os.environ["nnUNet_raw"], args.dataset)
-    base = os.path.join(os.environ["nnUNet_results"], args.dataset,
-                        f"{args.trainer}__{args.plans}__{args.configuration}")
-    if not os.path.isdir(base):
-        raise SystemExit(f"no results folder: {base}")
+    bases = {t: os.path.join(os.environ["nnUNet_results"], args.dataset, f"{t}__{args.plans}__{args.configuration}")
+             for t in trainers}
+    missing = [b for b in bases.values() if not os.path.isdir(b)]
+    if missing:
+        raise SystemExit("no results folder: " + ", ".join(missing))
     wandb = None
     if not args.no_wandb:
         import wandb
-    run_eval(args, base, raw, wandb)
-    if not args.no_sweep:
-        run_sweep(args, base, raw, wandb)
+    results = []
+    for t in trainers:
+        args.trainer, args.label = t, setting_label(t)
+        args.group = group or f"nnunet-{args.configuration}-{t}"
+        r = run_eval(args, bases[t], raw, wandb)
+        if r:
+            results.append(r)
+        if not args.no_sweep:
+            run_sweep(args, bases[t], raw, wandb)
+    if len(results) > 1:
+        compare(results, args, wandb)
 
 
 if __name__ == "__main__":

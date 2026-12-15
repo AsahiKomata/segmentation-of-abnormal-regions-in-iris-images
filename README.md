@@ -99,7 +99,9 @@ python scripts/nnunet_eval.py --folds 0 1    # evaluation + threshold sweep (W&B
 Variants against under-segmentation (values fixed in advance; `_100epochs` or full 1000 epochs):
 `nnUNetTrainerWandbImagesTversky` (Tversky alpha 0.3 / beta 0.7 in place of Dice),
 `nnUNetTrainerWandbImagesFG66` (66 % lesion-centred patches instead of 33 %) and
-`nnUNetTrainerWandbImagesTverskyFG66` (both). Evaluate with `--trainer <name>`.
+`nnUNetTrainerWandbImagesTverskyFG66` (both). W&B runs are named by setting
+(`tversky-100ep-fold0-...`). Pass several `--trainer` names to `nnunet_eval.py` to get a comparison
+table (also logged to W&B as `compare-...`).
 
 ## Setup
 

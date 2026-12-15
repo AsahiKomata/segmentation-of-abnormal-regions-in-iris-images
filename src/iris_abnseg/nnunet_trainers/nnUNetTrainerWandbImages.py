@@ -54,6 +54,21 @@ def overlay_rgb(gray: np.ndarray, gt: np.ndarray, pred: np.ndarray, alpha: float
     return rgb.clip(0, 255).astype(np.uint8)
 
 
+def setting_label(trainer_name: str) -> str:
+    """Short name of a trainer's setting for W&B run names: ``baseline-100ep``, ``tversky-100ep``,
+    ``fg66-1000ep``, ``tversky-fg66-100ep``; other trainers keep their class name."""
+    prefix = "nnUNetTrainerWandbImages"
+    if not trainer_name.startswith(prefix):
+        return trainer_name
+    rest = trainer_name[len(prefix):]
+    epochs = "1000"
+    if rest.endswith("epochs") and "_" in rest:
+        rest, ep = rest.rsplit("_", 1)
+        epochs = ep[:-len("epochs")]
+    parts = [p for p in ("Tversky", "FG66") if p in rest]
+    return "-".join([p.lower() for p in parts] or ["baseline"]) + f"-{epochs}ep"
+
+
 class TverskyLoss(nn.Module):
     """Soft Tversky loss with the interface of nnU-Net's MemoryEfficientSoftDiceLoss (returns the
     negative index). T = TP / (TP + alpha FP + beta FN); alpha = beta = 0.5 gives soft Dice."""
@@ -149,19 +164,23 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
 
     # ------------------------------------------------------------------ helpers
     def _name_wandb_run(self):
-        """Prefix W&B's auto-generated run name with the fold (``fold0-twilight-night-16``),
-        tag it, and save its id/name/url to ``wandb_run.json`` in the fold folder so that
-        later evaluation can log into the same run. Resumed runs keep their name."""
+        """Prefix W&B's auto-generated run name with the setting and fold
+        (``tversky-100ep-fold0-twilight-night-16``), tag it, and save its id/name/url to
+        ``wandb_run.json`` in the fold folder so that later evaluation can log into the same run.
+        Runs named by older versions (``fold0-...``) get the setting prefix when resumed."""
         lg = self._wandb_logger()
         if lg is None or self.local_rank != 0:
             return
         run = lg.run
-        prefix = f"fold{self.fold}-"
-        auto = run.name or run.id
-        if not (auto.startswith(prefix) or auto == f"fold{self.fold}"):  # keep older fixed names
-            run.name = prefix + auto
-        run.tags = tuple(sorted(set(run.tags or ()) | {f"fold{self.fold}", self.__class__.__name__}))
-        run.config.update({"fold": self.fold, "trainer": self.__class__.__name__,
+        label = setting_label(self.__class__.__name__)
+        name = run.name or run.id
+        if not name.startswith(f"fold{self.fold}"):
+            name = f"fold{self.fold}-{name}"
+        if not name.startswith(f"{label}-"):
+            name = f"{label}-{name}"
+        run.name = name
+        run.tags = tuple(sorted(set(run.tags or ()) | {f"fold{self.fold}", self.__class__.__name__, label}))
+        run.config.update({"fold": self.fold, "trainer": self.__class__.__name__, "setting": label,
                            "loss": "tversky+ce" if self.tversky_alpha_beta else "dice+ce",
                            "tversky_alpha_beta": list(self.tversky_alpha_beta or ()),
                            "oversample_foreground_percent": self.oversample_foreground_percent},
