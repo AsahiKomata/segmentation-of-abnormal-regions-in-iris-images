@@ -21,6 +21,36 @@ outputs/           # predictions, logs (git-ignored)
 1. IrisParseNet: convert official Caffe weights to PyTorch, check against the reference sample, run inference on local images.
 2. Baselines: nnU-Net v2 (2D), Dino U-Net; subject-wise CV; custom evaluator that keeps empty-mask cases.
 
+## IrisParseNet (PyTorch port of the official Caffe weights)
+
+The Caffe graph (`deploy_bottom_up.pt`) is executed layer by layer in PyTorch
+(`src/iris_abnseg/models/caffe_net.py`), and weights are read from `.caffemodel`
+without installing Caffe (`src/iris_abnseg/caffe_io.py`).
+
+```bash
+# 1. official files (GPL-3.0, not committed) -> weights/irisparsenet/
+B=https://raw.githubusercontent.com/xiamenwcy/IrisParseNet/master
+curl -L $B/Codes/IrisParseNet/model/casia/deploy_bottom_up.pt -o weights/irisparsenet/deploy_casia.prototxt
+# caffemodels: Google Drive links in the official README (casia / miche / nice)
+
+# 2. convert
+python scripts/irisparsenet_convert.py --prototxt weights/irisparsenet/deploy_casia.prototxt \
+  --caffemodel weights/irisparsenet/dl_casia/casia_iris_iter_30000.caffemodel \
+  --out weights/irisparsenet/irisparsenet_casia.pth
+
+# 3. check against the official MICHE sample (Codes/Post-processing/data)
+python scripts/irisparsenet_verify.py --prototxt weights/irisparsenet/deploy_miche.prototxt \
+  --weights weights/irisparsenet/irisparsenet_miche.pth --ref-dir weights/irisparsenet/ref
+
+# 4. inference on a folder
+python scripts/irisparsenet_infer.py --prototxt weights/irisparsenet/deploy_casia.prototxt \
+  --weights weights/irisparsenet/irisparsenet_casia.pth --images data/iris_tissue/images \
+  --out outputs/irisparsenet_casia --scales 1.0
+```
+
+Verification: on the official sample the `iris` and `pupil` maps match the reference
+exactly (max |diff| = 0 on the 0–255 scale) and the binary `mask` has IoU = 1.0.
+
 ## Setup
 
 ```bash
