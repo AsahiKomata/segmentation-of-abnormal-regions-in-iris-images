@@ -7,7 +7,8 @@ for running on a server. Paths come from the nnUNet_raw / nnUNet_results environ
     python scripts/nnunet_eval.py --folds 0 1 --no-wandb # print only
 
 Evaluation (per fold and pooled over folds): lesion Dice / recall / precision pooled over lesion
-pixels, healthy false-positive rate. With W&B, each fold's images and metrics go into that fold's
+pixels, healthy false-positive rate, and lesion-level detection: each connected GT region counts
+as found if any predicted pixel touches it (small lesions weigh as much as large ones here). With W&B, each fold's images and metrics go into that fold's
 training run (wandb_run.json written by nnUNetTrainerWandbImages).
 
 Threshold sweep: reads validation/*.npz (needs training with --npz). The leave-one-fold-out line
@@ -46,6 +47,21 @@ def centre(img, *ms):
     return (img[sl], *[x[sl] for x in ms])
 
 
+def components(mask):
+    """connected regions (8-connectivity) as a label image and their count"""
+    n, lab = cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)
+    return lab, n - 1
+
+
+def object_counts(gt, pred):
+    """GT regions, GT regions touched by the prediction, predicted regions touching no GT"""
+    gl, gn = components(gt)
+    pl, pn = components(pred)
+    hit = len(set(np.unique(gl[pred])) - {0})
+    fp = len(set(range(1, pn + 1)) - set(np.unique(pl[gt])))
+    return gn, hit, fp
+
+
 def evaluate(base, raw, subjects, fold):
     rows, tp, fp, fn = [], 0, 0, 0
     for p in sorted(glob.glob(f"{base}/fold_{fold}/validation/*.png")):
@@ -58,18 +74,24 @@ def evaluate(base, raw, subjects, fold):
         if lesion:
             tp, fp, fn = tp + a, fp + b, fn + c
         dice = 2 * a / (2 * a + b + c) if (a + b + c) else 1.0
+        n_gt, n_hit, n_fp = object_counts(gt, pred)
         rows.append(dict(case=case, subject=subjects.get(case, "?"), lesion=lesion, dice=dice,
                          recall=ratio(a, a + c), precision=ratio(a, a + b), tp=a, fp=b, fn=c,
+                         gt_regions=n_gt, found_regions=n_hit, fp_regions=n_fp,
                          pred_px=int(pred.sum()), gt_px=int(gt.sum()), img=img, gt=gt, pred=pred))
     healthy = [r for r in rows if not r["lesion"]]
     n_lesion = len(rows) - len(healthy)
+    obj = {k: sum(r[k] for r in rows) for k in ("gt_regions", "found_regions", "fp_regions")}
     m = dict(fold=fold, n=len(rows), n_lesion=n_lesion, n_healthy=len(healthy),
              lesion_dice_pooled=ratio(2 * tp, 2 * tp + fp + fn),
              lesion_recall_pooled=ratio(tp, tp + fn),  # share of lesion pixels found
              lesion_precision_pooled=ratio(tp, tp + fp),  # share of predicted pixels that are lesion
              lesion_dice_mean=float(np.mean([r["dice"] for r in rows if r["lesion"]])) if n_lesion else float("nan"),
              healthy_fp_rate=float(np.mean([r["pred_px"] > 0 for r in healthy])) if healthy else float("nan"),
-             healthy_fp_px_mean=float(np.mean([r["pred_px"] for r in healthy])) if healthy else float("nan"))
+             healthy_fp_px_mean=float(np.mean([r["pred_px"] for r in healthy])) if healthy else float("nan"),
+             # lesion level: share of GT regions touched by the prediction; false regions per image
+             region_detect_rate=ratio(obj["found_regions"], obj["gt_regions"]),
+             fp_regions_per_image=ratio(obj["fp_regions"], len(rows)), **obj)
     return m, rows, (tp, fp, fn)
 
 
@@ -103,7 +125,8 @@ def log_fold(wandb, args, base, fold, m, rows):
              "val/lesion_overlay": [wimg(r, True) for r in lesion],
              "val/healthy_false_positive_overlay": [wimg(r, True) for r in healthy_fp[:MAX_IMAGES]]}
     media = {k: v for k, v in media.items() if v}
-    cols = ["case", "subject", "lesion", "dice", "recall", "precision", "tp", "fp", "fn", "pred_px", "gt_px"]
+    cols = ["case", "subject", "lesion", "dice", "recall", "precision", "tp", "fp", "fn", "pred_px", "gt_px",
+            "gt_regions", "found_regions", "fp_regions"]
     table = wandb.Table(columns=cols, data=[[r[k] for k in cols] for r in rows])
     run.log({**media, "val/per_image": table, **{f"eval/{k}": v for k, v in m.items() if k != "fold"}})
     print(f"  fold {fold} -> {run.url}")
@@ -130,15 +153,21 @@ def run_eval(args, base, raw, wandb):
     pooled = ratio(2 * all_tp, 2 * all_tp + all_fp + all_fn)
     fp_rate = float(np.average([m["healthy_fp_rate"] for m in summary], weights=[m["n_healthy"] for m in summary]))
     recall, precision = ratio(all_tp, all_tp + all_fn), ratio(all_tp, all_tp + all_fp)
+    obj = {k: sum(m[k] for m in summary) for k in ("gt_regions", "found_regions", "fp_regions")}
+    detect = ratio(obj["found_regions"], obj["gt_regions"])
+    fp_reg = ratio(obj["fp_regions"], sum(m["n"] for m in summary))
     folds = "".join(str(m["fold"]) for m in summary)
     print(f"ALL FOLDS {folds}: lesion Dice pooled {pooled:.4f} | recall {recall:.4f} | precision {precision:.4f} "
           f"| healthy FP rate {fp_rate:.3f}")
+    print(f"  lesion regions found {obj['found_regions']}/{obj['gt_regions']} ({detect:.3f}) "
+          f"| false regions {obj['fp_regions']} ({fp_reg:.3f} per image)")
     if wandb:
         import pandas as pd
         run = wandb.init(project=args.project, entity=args.entity or None, group=args.group,
                          name=f"cv-summary-folds{folds}", job_type="eval", reinit="finish_previous")
         run.log({"cv/lesion_dice_pooled": pooled, "cv/lesion_recall_pooled": recall,
                  "cv/lesion_precision_pooled": precision, "cv/healthy_fp_rate": fp_rate,
+                 "cv/region_detect_rate": detect, "cv/fp_regions_per_image": fp_reg,
                  "cv/per_fold": wandb.Table(dataframe=pd.DataFrame(summary))})
         print(f"  cv summary -> {run.url}")
         run.finish()

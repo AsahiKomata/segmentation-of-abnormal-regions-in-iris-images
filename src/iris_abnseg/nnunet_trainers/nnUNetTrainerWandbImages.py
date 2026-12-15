@@ -15,6 +15,14 @@ e.g. ``-tr nnUNetTrainerWandbImages_100epochs``.
 It also saves ``checkpoint_latest.pth`` every ``save_every_epochs`` (10) epochs instead of 50,
 so a dropped Colab session loses at most 10 epochs, and makes W&B resume work on Google Drive
 (which cannot hold the ``wandb/latest-run`` symlink nnU-Net reads the run id from).
+
+Variants against under-segmentation (lesions found but drawn too small), with values fixed in
+advance rather than tuned on validation:
+
+- ``...Tversky...``: the soft Dice term of nnU-Net's Dice + CE loss is replaced by the Tversky
+  index with alpha = 0.3 (false positives) and beta = 0.7 (false negatives), so missed lesion
+  pixels cost more than extra ones (alpha = beta = 0.5 is Dice).
+- ``...FG66...``: 66 % of each batch is sampled around a lesion instead of nnU-Net's 33 %.
 """
 
 from __future__ import annotations
@@ -25,7 +33,10 @@ import os
 import numpy as np
 import torch
 
+from torch import nn
+
 from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+from nnunetv2.utilities.ddp_allgather import AllGatherGrad
 
 
 # overlay colours (RGB): ground truth only = missed (red), prediction only = false positive
@@ -43,11 +54,57 @@ def overlay_rgb(gray: np.ndarray, gt: np.ndarray, pred: np.ndarray, alpha: float
     return rgb.clip(0, 255).astype(np.uint8)
 
 
+class TverskyLoss(nn.Module):
+    """Soft Tversky loss with the interface of nnU-Net's MemoryEfficientSoftDiceLoss (returns the
+    negative index). T = TP / (TP + alpha FP + beta FN); alpha = beta = 0.5 gives soft Dice."""
+
+    def __init__(self, apply_nonlin=None, batch_dice: bool = False, do_bg: bool = True, smooth: float = 1.,
+                 ddp: bool = True, alpha: float = 0.3, beta: float = 0.7):
+        super().__init__()
+        self.apply_nonlin, self.batch_dice, self.do_bg = apply_nonlin, batch_dice, do_bg
+        self.smooth, self.ddp, self.alpha, self.beta = smooth, ddp, alpha, beta
+
+    def forward(self, x, y, loss_mask=None):
+        if self.apply_nonlin is not None:
+            x = self.apply_nonlin(x)
+        axes = tuple(range(2, x.ndim))
+        with torch.no_grad():
+            if x.ndim != y.ndim:
+                y = y.view((y.shape[0], 1, *y.shape[1:]))
+            if x.shape == y.shape:
+                y_onehot = y.to(torch.float32)
+            else:
+                y_onehot = torch.zeros(x.shape, device=x.device, dtype=torch.float32)
+                y_onehot.scatter_(1, y.long(), 1)
+            if not self.do_bg:
+                y_onehot = y_onehot[:, 1:]
+            if loss_mask is not None:
+                y_onehot = y_onehot * loss_mask
+            sum_gt = y_onehot.sum(axes, dtype=torch.float32)
+        if not self.do_bg:
+            x = x[:, 1:]
+        if loss_mask is not None:
+            x = x * loss_mask
+        tp = (x * y_onehot).sum(axes, dtype=torch.float32)
+        sum_pred = x.sum(axes, dtype=torch.float32)
+        if self.batch_dice:
+            if self.ddp:
+                tp = AllGatherGrad.apply(tp).sum(0, dtype=torch.float32)
+                sum_pred = AllGatherGrad.apply(sum_pred).sum(0, dtype=torch.float32)
+                sum_gt = AllGatherGrad.apply(sum_gt).sum(0, dtype=torch.float32)
+            tp, sum_pred, sum_gt = (t.sum(0, dtype=torch.float32) for t in (tp, sum_pred, sum_gt))
+        fp, fn = sum_pred - tp, sum_gt - tp
+        ti = (tp + self.smooth) / (tp + self.alpha * fp + self.beta * fn + self.smooth).clamp_min(1e-8)
+        return -ti.mean()
+
+
 class nnUNetTrainerWandbImages(nnUNetTrainer):
     log_images_every = 10
     n_lesion_cases = 6
     n_healthy_cases = 2
     save_every_epochs = 10
+    tversky_alpha_beta: tuple[float, float] | None = None  # None: nnU-Net's soft Dice
+    oversample_fg: float | None = None  # None: nnU-Net's 0.33
 
     def __init__(self, plans: dict, configuration: str, fold: int, dataset_json: dict,
                  device: torch.device = torch.device("cuda")):
@@ -55,6 +112,8 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
             self._prepare_wandb_resume(plans, configuration, fold)
         super().__init__(plans, configuration, fold, dataset_json, device)
         self.save_every = self.save_every_epochs
+        if self.oversample_fg is not None:
+            self.oversample_foreground_percent = self.oversample_fg
         self._vis_cases = None  # list of (case, image CHW float32, label HW uint8)
         self._name_wandb_run()
 
@@ -102,12 +161,31 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
         if not (auto.startswith(prefix) or auto == f"fold{self.fold}"):  # keep older fixed names
             run.name = prefix + auto
         run.tags = tuple(sorted(set(run.tags or ()) | {f"fold{self.fold}", self.__class__.__name__}))
-        run.config.update({"fold": self.fold, "trainer": self.__class__.__name__}, allow_val_change=True)
+        run.config.update({"fold": self.fold, "trainer": self.__class__.__name__,
+                           "loss": "tversky+ce" if self.tversky_alpha_beta else "dice+ce",
+                           "tversky_alpha_beta": list(self.tversky_alpha_beta or ()),
+                           "oversample_foreground_percent": self.oversample_foreground_percent},
+                          allow_val_change=True)
         info = {"id": run.id, "name": run.name, "project": run.project, "entity": run.entity,
                 "url": getattr(run, "url", None)}
         with open(f"{self.output_folder}/wandb_run.json", "w") as f:
             json.dump(info, f, indent=2)
         self.print_to_log_file(f"W&B run: {run.name} ({info['url']})")
+
+    def _build_loss(self):
+        loss = super()._build_loss()
+        if self.tversky_alpha_beta is None:
+            return loss
+        inner = loss.loss if hasattr(loss, "weight_factors") else loss  # unwrap deep supervision
+        old = inner.dc
+        old = getattr(old, "_orig_mod", old)  # torch.compile wrapper
+        alpha, beta = self.tversky_alpha_beta
+        inner.dc = TverskyLoss(apply_nonlin=old.apply_nonlin, batch_dice=old.batch_dice, do_bg=old.do_bg,
+                               smooth=old.smooth, ddp=old.ddp, alpha=alpha, beta=beta)
+        if self._do_i_compile():
+            inner.dc = torch.compile(inner.dc)
+        self.print_to_log_file(f"loss: Tversky (alpha={alpha}, beta={beta}) + CE")
+        return loss
 
     def _wandb_logger(self):
         for lg in getattr(self.logger, "loggers", []):
@@ -222,3 +300,31 @@ class nnUNetTrainerWandbImages_50epochs(nnUNetTrainerWandbImages):
                  device: torch.device = torch.device("cuda")):
         super().__init__(plans, configuration, fold, dataset_json, device)
         self.num_epochs = 50
+
+
+# --- variants against under-segmentation (fixed values, see module docstring) ---------------
+
+class nnUNetTrainerWandbImagesTversky(nnUNetTrainerWandbImages):
+    tversky_alpha_beta = (0.3, 0.7)
+
+
+class nnUNetTrainerWandbImagesFG66(nnUNetTrainerWandbImages):
+    oversample_fg = 0.66
+
+
+class nnUNetTrainerWandbImagesTverskyFG66(nnUNetTrainerWandbImages):
+    tversky_alpha_beta = (0.3, 0.7)
+    oversample_fg = 0.66
+
+
+class nnUNetTrainerWandbImagesTversky_100epochs(nnUNetTrainerWandbImages_100epochs):
+    tversky_alpha_beta = (0.3, 0.7)
+
+
+class nnUNetTrainerWandbImagesFG66_100epochs(nnUNetTrainerWandbImages_100epochs):
+    oversample_fg = 0.66
+
+
+class nnUNetTrainerWandbImagesTverskyFG66_100epochs(nnUNetTrainerWandbImages_100epochs):
+    tversky_alpha_beta = (0.3, 0.7)
+    oversample_fg = 0.66

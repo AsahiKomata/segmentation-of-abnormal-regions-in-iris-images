@@ -96,6 +96,11 @@ CUDA_VISIBLE_DEVICES=1 nnUNetv2_train 2 2d 0 -tr nnUNetTrainerWandbImages_100epo
 python scripts/nnunet_eval.py --folds 0 1    # evaluation + threshold sweep (W&B; --no-wandb to print only)
 ```
 
+Variants against under-segmentation (values fixed in advance; `_100epochs` or full 1000 epochs):
+`nnUNetTrainerWandbImagesTversky` (Tversky alpha 0.3 / beta 0.7 in place of Dice),
+`nnUNetTrainerWandbImagesFG66` (66 % lesion-centred patches instead of 33 %) and
+`nnUNetTrainerWandbImagesTverskyFG66` (both). Evaluate with `--trainer <name>`.
+
 ## Setup
 
 Use a native arm64 Python on Apple Silicon (an x86 Python under Rosetta gets an old
