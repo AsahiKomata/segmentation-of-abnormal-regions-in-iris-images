@@ -49,7 +49,7 @@ def main() -> None:
 
     params = RoiParams(remove_eyelid=args.remove_eyelid)
     pred, out = Path(args.pred), Path(args.out)
-    for sub in ("roi", "annulus", "overlay"):
+    for sub in ("roi", "annulus", "visible", "overlay", "overlay_visible"):
         (out / sub).mkdir(parents=True, exist_ok=True)
 
     rows = []
@@ -65,14 +65,17 @@ def main() -> None:
         methods[r.get("method")] = methods.get(r.get("method"), 0) + 1
         cv2.imwrite(str(out / "roi" / f"{stem}.png"), r["roi"].astype(np.uint8) * 255)
         cv2.imwrite(str(out / "annulus" / f"{stem}.png"), r["annulus"].astype(np.uint8) * 255)
+        cv2.imwrite(str(out / "visible" / f"{stem}.png"), r["visible"].astype(np.uint8) * 255)
         gt = None
         if args.gt:
             g = cv2.imread(str(Path(args.gt) / f"{stem}.png"), cv2.IMREAD_UNCHANGED)
             gt = (g[..., :3].max(2) if g.ndim == 3 else g) > 0
             n = max(gt.sum(), 1)
             rows.append((stem, (gt & r["annulus"]).sum() / n, (gt & r["roi"]).sum() / n,
-                         (gt & r["pupil"]).sum() / n, r["roi"].sum()))
+                         (gt & r["pupil"]).sum() / n, r["roi"].sum(),
+                         (gt & r["visible"]).sum() / n, r["visible"].sum()))
         cv2.imwrite(str(out / "overlay" / f"{stem}.png"), visualize(img, r, gt))
+        cv2.imwrite(str(out / "overlay_visible" / f"{stem}.png"), visualize(img, {**r, "roi": r["visible"]}, gt))
 
     print("limbus fit:", methods)
     if rows:
@@ -80,10 +83,14 @@ def main() -> None:
         print(f"{len(rows)} images | lesion px inside annulus: mean {a[:, 0].mean():.3f} min {a[:, 0].min():.3f}"
               f" | inside ROI: mean {a[:, 1].mean():.3f} min {a[:, 1].min():.3f}"
               f" | lost to pupil: mean {a[:, 2].mean():.3f} | ROI area median {int(np.median(a[:, 3]))} px")
+        print(f"visible ROI: lesion px inside mean {a[:, 4].mean():.3f} min {a[:, 4].min():.3f}"
+              f" | area median {int(np.median(a[:, 5]))} px ({np.median(a[:, 5] / a[:, 3]):.0%} of ROI)")
         worst = sorted(rows, key=lambda x: x[2])[:5]
-        print("lowest ROI coverage:", ", ".join(f"{s} {c:.2f}" for s, _, c, _, _ in worst))
+        print("lowest ROI coverage:", ", ".join(f"{x[0]} {x[2]:.2f}" for x in worst))
+        worst = sorted(rows, key=lambda x: x[5])[:5]
+        print("lowest visible coverage:", ", ".join(f"{x[0]} {x[5]:.2f}" for x in worst))
         with open(out / "coverage.csv", "w") as f:
-            f.write("stem,annulus_cov,roi_cov,pupil_loss,roi_area\n")
+            f.write("stem,annulus_cov,roi_cov,pupil_loss,roi_area,visible_cov,visible_area\n")
             for s, *v in rows:
                 f.write(s + "," + ",".join(f"{x:.4f}" for x in v) + "\n")
 

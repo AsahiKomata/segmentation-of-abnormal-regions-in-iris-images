@@ -16,7 +16,8 @@ them to find the *geometry* and then rebuild the region with morphology:
 4. eyelid (optional, conservative): border-connected non-iris regions in the upper/lower
             sectors that are brighter than the iris (skin). Off by default.
 
-ROI = annulus [- eyelid]
+ROI     = annulus [- eyelid]       (full limbus circle, extends under the lids)
+visible = annulus & convex hull of the visible iris region (eyelid-covered part removed)
 """
 
 from __future__ import annotations
@@ -44,6 +45,8 @@ class RoiParams:
     eyelid_sector_deg: float = 60  # half-width of the upper/lower sectors (from vertical)
     eyelid_min_area: int = 300
     eyelid_brighter: float = 10    # mean intensity must exceed the iris median by this
+    visible_sector_deg: float = 60 # parts of the limbus missing from the visible hull count as
+                                   # eyelid only if their centroid is within this angle of vertical
 
 
 def _disk(r: int) -> np.ndarray:
@@ -110,6 +113,10 @@ def _limbus(m: np.ndarray, pu: np.ndarray, p: RoiParams, edge: np.ndarray | None
     hull = cv2.convexHull(cnt)
     if len(hull) < 5:
         return None, None
+    # visible (not eyelid-covered) eye opening over the iris: convex hull of the region, so
+    # lesion notches at the edge are filled while eyelid chords stay as the boundary
+    visible = np.zeros(m.shape, np.uint8)
+    cv2.fillConvexPoly(visible, hull, 1)
     ellipse = cv2.fitEllipse(hull)  # fallback
     method = "hull_ellipse"
 
@@ -132,7 +139,7 @@ def _limbus(m: np.ndarray, pu: np.ndarray, p: RoiParams, edge: np.ndarray | None
     cv2.ellipse(limbus, ellipse, 1, -1)
     if p.limbus_dilate_px:
         limbus = cv2.dilate(limbus, _disk(p.limbus_dilate_px))
-    return limbus > 0, (ellipse, method)
+    return limbus > 0, (ellipse, method, visible > 0)
 
 
 def _pupil(img: np.ndarray | None, pu: np.ndarray, limbus: np.ndarray, ellipse, p: RoiParams) -> np.ndarray:
@@ -206,6 +213,20 @@ def _eyelid(img, m, annulus, limbus, ellipse, p: RoiParams) -> np.ndarray:
     return out
 
 
+def _visible(limbus: np.ndarray, hull_mask: np.ndarray, ellipse, p: RoiParams) -> np.ndarray:
+    """Limbus minus the eyelid caps. Pixels of the limbus outside the visible hull are
+    treated as eyelid only when they lie in the upper/lower sector (eyelids never cover
+    the iris from the side); lateral gaps are usually missed iris or lesions and are kept."""
+    (cx, cy), _, _ = ellipse
+    h, w = limbus.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    ang = np.degrees(np.arctan2(np.abs(xx - cx), np.abs(yy - cy)))  # 0 = straight up/down
+    lid = limbus & ~hull_mask & (ang <= p.visible_sector_deg)
+    # drop slivers left at the ends of the eyelid chord
+    lid = cv2.morphologyEx(lid.astype(np.uint8), cv2.MORPH_OPEN, _disk(2)) > 0
+    return limbus & ~lid
+
+
 def build_iris_roi(mask: np.ndarray, pupil: np.ndarray, image: np.ndarray | None = None,
                    params: RoiParams | None = None, edge: np.ndarray | None = None) -> dict:
     """``mask`` / ``pupil``: IrisParseNet maps in [0, 1] (or 0-255); ``image``: grayscale input
@@ -223,10 +244,12 @@ def build_iris_roi(mask: np.ndarray, pupil: np.ndarray, image: np.ndarray | None
     ed = None if edge is None else edge / (255.0 if float(edge.max()) > 1.0 else 1.0)
     limbus, fit = _limbus(m, pu, p, ed)
     if limbus is None:
-        return {"roi": empty, "annulus": empty, "limbus": empty, "pupil": empty, "eyelid": empty, "ellipse": None}
-    ellipse, method = fit
+        return {"roi": empty, "annulus": empty, "visible": empty, "limbus": empty, "pupil": empty,
+                "eyelid": empty, "ellipse": None, "method": None}
+    ellipse, method, hull_mask = fit
+    visible = _visible(limbus, hull_mask, ellipse, p)
     pupil_m = _pupil(img, pu, limbus, ellipse, p)
     annulus = limbus & ~pupil_m
     eyelid = _eyelid(img, m, annulus, limbus, ellipse, p) if p.remove_eyelid else empty
-    return {"roi": annulus & ~eyelid, "annulus": annulus, "limbus": limbus, "pupil": pupil_m,
-            "eyelid": eyelid, "ellipse": ellipse, "method": method}
+    return {"roi": annulus & ~eyelid, "annulus": annulus, "visible": annulus & visible,
+            "limbus": limbus, "pupil": pupil_m, "eyelid": eyelid, "ellipse": ellipse, "method": method}
