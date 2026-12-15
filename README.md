@@ -84,6 +84,18 @@ in Drive at `MyDrive/iris_abnseg/nnunet_Dataset002_colab.zip`, then open
 [notebooks/nnunet_colab.ipynb](https://colab.research.google.com/github/AsahiKomata/segmentation-of-abnormal-regions-in-iris-images/blob/main/notebooks/nnunet_colab.ipynb)
 with a GPU runtime. Results go to Drive; re-running resumes unfinished folds.
 
+### GPU server
+
+Same steps as the notebook, from a shell (`nnUNet_raw`, `nnUNet_preprocessed`, `nnUNet_results`
+set; copy `src/iris_abnseg/nnunet_trainers/nnUNetTrainerWandbImages.py` into
+`nnunetv2/training/nnUNetTrainer/variants/`). On an NVIDIA driver older than CUDA 13, install
+torch and torchvision from a CUDA 12 index (e.g. `--index-url https://download.pytorch.org/whl/cu128`).
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nnUNetv2_train 2 2d 0 -tr nnUNetTrainerWandbImages_100epochs --npz
+python scripts/nnunet_eval.py --folds 0 1    # evaluation + threshold sweep (W&B; --no-wandb to print only)
+```
+
 ## Setup
 
 Use a native arm64 Python on Apple Silicon (an x86 Python under Rosetta gets an old
