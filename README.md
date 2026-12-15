@@ -51,12 +51,41 @@ python scripts/irisparsenet_infer.py --prototxt weights/irisparsenet/deploy_casi
 Verification: on the official sample the `iris` and `pupil` maps match the reference
 exactly (max |diff| = 0 on the 0–255 scale) and the binary `mask` has IoU = 1.0.
 
-## Setup
+## Iris ROI, 512x512 crops and nnU-Net dataset
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+# iris ROI (limbus circle minus pupil; lesions and eyelid-covered parts kept) + limbus.csv
+python scripts/make_iris_roi.py --pred outputs/irisparsenet_casia/scale_1 \
+  --images data/iris_tissue/images --gt data/iris_tissue/masks --out outputs/iris_roi
+
+# 512x512 crops around the limbus, zero padded (crop_params.csv maps back)
+python scripts/crop_iris.py --limbus outputs/iris_roi/limbus.csv \
+  --src image=data/iris_tissue/images --src mask=data/iris_tissue/masks \
+  --src roi=outputs/iris_roi/roi --out outputs/crop512
+
+# nnU-Net v2 raw dataset + subject-wise splits_final.json
+export nnUNet_raw=$PWD/nnunet/raw nnUNet_preprocessed=$PWD/nnunet/preprocessed nnUNet_results=$PWD/nnunet/results
+python scripts/to_nnunet.py --crops outputs/crop512 --id 1 --name IrisTissue \
+  --raw $nnUNet_raw --preprocessed $nnUNet_preprocessed --folds 5
+nnUNetv2_plan_and_preprocess -d 1 -c 2d --verify_dataset_integrity
+nnUNetv2_train 1 2d 0 -tr nnUNetTrainer_100epochs   # fold 0; GPU recommended
 ```
+
+`nnunet/` (data) is git-ignored.
+
+## Setup
+
+Use a native arm64 Python on Apple Silicon (an x86 Python under Rosetta gets an old
+torch without MPS). Example with uv:
+
+```bash
+pip install uv && uv python install cpython-3.12-macos-aarch64-none
+$(uv python find cpython-3.12-macos-aarch64-none) -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt nnunetv2
+python -c "import torch; print(torch.backends.mps.is_available())"   # True on Apple Silicon
+```
+
+Train on Apple Silicon with `-device mps`.
 
 ## Notes
 

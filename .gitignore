@@ -25,3 +25,6 @@ venv/
 .DS_Store
 .vscode/
 .idea/
+
+# nnU-Net working folders (data)
+nnunet/
