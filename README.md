@@ -77,6 +77,13 @@ nnUNetv2_train 2 2d 0 -tr nnUNetTrainer_100epochs -device mps   # fold 0 (cuda o
 
 `nnunet/` (data) is git-ignored.
 
+### Colab
+
+Zip `nnunet/raw/Dataset002_IrisTissueHealthy` (with `splits_final.json` copied in) and put it
+in Drive at `MyDrive/iris_abnseg/nnunet_Dataset002_colab.zip`, then open
+[notebooks/nnunet_colab.ipynb](https://colab.research.google.com/github/AsahiKomata/segmentation-of-abnormal-regions-in-iris-images/blob/main/notebooks/nnunet_colab.ipynb)
+with a GPU runtime. Results go to Drive; re-running resumes unfinished folds.
+
 ## Setup
 
 Use a native arm64 Python on Apple Silicon (an x86 Python under Rosetta gets an old
