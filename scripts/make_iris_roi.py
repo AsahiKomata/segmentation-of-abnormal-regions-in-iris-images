@@ -53,12 +53,16 @@ def main() -> None:
         (out / sub).mkdir(parents=True, exist_ok=True)
 
     rows = []
+    methods: dict = {}
     for mp in sorted((pred / "mask").glob("*.png")):
         stem = mp.stem
         mask = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE).astype(np.float32)
         pupil = cv2.imread(str(pred / "pupil" / f"{stem}.png"), cv2.IMREAD_GRAYSCALE).astype(np.float32)
         img = cv2.imread(str(Path(args.images) / f"{stem}.png"), cv2.IMREAD_GRAYSCALE)
-        r = build_iris_roi(mask, pupil, img, params)
+        edge_p = pred / "iris" / f"{stem}.png"
+        edge = cv2.imread(str(edge_p), cv2.IMREAD_GRAYSCALE).astype(np.float32) if edge_p.exists() else None
+        r = build_iris_roi(mask, pupil, img, params, edge=edge)
+        methods[r.get("method")] = methods.get(r.get("method"), 0) + 1
         cv2.imwrite(str(out / "roi" / f"{stem}.png"), r["roi"].astype(np.uint8) * 255)
         cv2.imwrite(str(out / "annulus" / f"{stem}.png"), r["annulus"].astype(np.uint8) * 255)
         gt = None
@@ -70,6 +74,7 @@ def main() -> None:
                          (gt & r["pupil"]).sum() / n, r["roi"].sum()))
         cv2.imwrite(str(out / "overlay" / f"{stem}.png"), visualize(img, r, gt))
 
+    print("limbus fit:", methods)
     if rows:
         a = np.array([x[1:] for x in rows], float)
         print(f"{len(rows)} images | lesion px inside annulus: mean {a[:, 0].mean():.3f} min {a[:, 0].min():.3f}"
