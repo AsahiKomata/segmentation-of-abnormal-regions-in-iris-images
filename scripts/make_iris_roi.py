@@ -54,6 +54,7 @@ def main() -> None:
 
     rows = []
     methods: dict = {}
+    limbus_rows = []
     for mp in sorted((pred / "mask").glob("*.png")):
         stem = mp.stem
         mask = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE).astype(np.float32)
@@ -63,6 +64,9 @@ def main() -> None:
         edge = cv2.imread(str(edge_p), cv2.IMREAD_GRAYSCALE).astype(np.float32) if edge_p.exists() else None
         r = build_iris_roi(mask, pupil, img, params, edge=edge)
         methods[r.get("method")] = methods.get(r.get("method"), 0) + 1
+        if r["ellipse"] is not None:
+            (ecx, ecy), (ew, eh), eang = r["ellipse"]
+            limbus_rows.append(f"{stem},{ecx:.2f},{ecy:.2f},{ew / 2:.2f},{eh / 2:.2f},{eang:.2f},{r['method']}")
         cv2.imwrite(str(out / "roi" / f"{stem}.png"), r["roi"].astype(np.uint8) * 255)
         cv2.imwrite(str(out / "annulus" / f"{stem}.png"), r["annulus"].astype(np.uint8) * 255)
         cv2.imwrite(str(out / "visible" / f"{stem}.png"), r["visible"].astype(np.uint8) * 255)
@@ -78,6 +82,8 @@ def main() -> None:
         cv2.imwrite(str(out / "overlay_visible" / f"{stem}.png"), visualize(img, {**r, "roi": r["visible"]}, gt))
 
     print("limbus fit:", methods)
+    with open(out / "limbus.csv", "w") as f:  # used by crop_iris.py
+        f.write("stem,cx,cy,rx,ry,angle,method\n" + "\n".join(limbus_rows) + "\n")
     if rows:
         a = np.array([x[1:] for x in rows], float)
         print(f"{len(rows)} images | lesion px inside annulus: mean {a[:, 0].mean():.3f} min {a[:, 0].min():.3f}"
