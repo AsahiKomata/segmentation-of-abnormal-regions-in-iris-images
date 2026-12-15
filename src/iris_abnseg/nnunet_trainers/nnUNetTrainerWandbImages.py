@@ -44,7 +44,8 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
     def _prepare_wandb_resume(self, plans: dict, configuration: str, fold: int):
         """nnU-Net finds the run to resume via ``wandb/latest-run/run-<id>.wandb``. Google Drive
         cannot store symlinks, so recreate that entry (an empty marker file) from the id saved in
-        ``wandb_run.json``. Does nothing if latest-run is already there."""
+        ``wandb_run.json`` (or, for runs started before that file existed, from the newest
+        ``wandb/run-<time>-<id>`` folder). Does nothing if latest-run is already there."""
         results = os.environ.get("nnUNet_results")
         if not results:
             return
@@ -52,13 +53,21 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
                            f"{self.__class__.__name__}__{plans['plans_name']}__{configuration}",
                            f"fold_{fold}")
         info_p = os.path.join(out, "wandb_run.json")
-        latest = os.path.join(out, "wandb", "latest-run")
-        if not os.path.isfile(info_p) or os.path.exists(latest):
+        wdir = os.path.join(out, "wandb")
+        latest = os.path.join(wdir, "latest-run")
+        if not os.path.isdir(wdir) or os.path.exists(latest):
             return
+        if os.path.isfile(info_p):
+            with open(info_p) as f:
+                run_id = json.load(f)["id"]
+        else:  # runs started by an older version: take the id of the newest run-<time>-<id> folder
+            runs = sorted(d for d in os.listdir(wdir)
+                          if d.startswith(("run-", "offline-run-")) and os.path.isdir(os.path.join(wdir, d)))
+            if not runs:
+                return
+            run_id = runs[-1].rsplit("-", 1)[-1]
         if os.path.islink(latest):  # dangling symlink
             os.remove(latest)
-        with open(info_p) as f:
-            run_id = json.load(f)["id"]
         os.makedirs(latest, exist_ok=True)
         open(os.path.join(latest, f"run-{run_id}.wandb"), "a").close()
 
@@ -73,7 +82,7 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
         run = lg.run
         prefix = f"fold{self.fold}-"
         auto = run.name or run.id
-        if not auto.startswith(prefix):
+        if not (auto.startswith(prefix) or auto == f"fold{self.fold}"):  # keep older fixed names
             run.name = prefix + auto
         run.tags = tuple(sorted(set(run.tags or ()) | {f"fold{self.fold}", self.__class__.__name__}))
         run.config.update({"fold": self.fold, "trainer": self.__class__.__name__}, allow_val_change=True)
