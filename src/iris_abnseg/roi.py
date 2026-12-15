@@ -1,0 +1,175 @@
+"""Build an iris ROI for the downstream abnormal-region model from IrisParseNet maps.
+
+IrisParseNet's iris mask treats lesions as "not iris" (they become holes) and its pupil
+map also fires on dark lesions, so neither can be used as the ROI directly. We only use
+them to find the *geometry* and then rebuild the region with morphology:
+
+1. limbus : opening (cut thin bridges to sclera blobs) -> largest component -> closing ->
+            hole filling -> ellipse fitted to the convex hull of the outer contour
+2. pupil  : among pupil-map components inside the limbus, pick the darkest / most central
+            one as a seed, then grow it on the *image* with an intensity threshold halfway
+            between the seed and the iris. Grey lesions stay outside the pupil; irregular
+            pupils keep their shape. Specular reflections are filled.
+3. annulus: limbus minus pupil  (lesions are *inside*, which is what the downstream model needs)
+4. eyelid (optional, conservative): border-connected non-iris regions in the upper/lower
+            sectors that are brighter than the iris (skin). Off by default.
+
+ROI = annulus [- eyelid]
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+
+@dataclass
+class RoiParams:
+    thr: float = 0.5               # threshold for the sigmoid maps
+    open_px: int = 7               # opening radius to detach sclera / skin blobs
+    close_px: int = 15             # closing radius for the iris region
+    limbus_dilate_px: int = 3      # grow the limbus ellipse a little (boundary uncertainty)
+    pupil_close_px: int = 3
+    pupil_dilate_px: int = 1       # thin margin around the pupil kept out of the ROI
+    remove_eyelid: bool = False
+    eyelid_sector_deg: float = 60  # half-width of the upper/lower sectors (from vertical)
+    eyelid_min_area: int = 300
+    eyelid_brighter: float = 10    # mean intensity must exceed the iris median by this
+
+
+def _disk(r: int) -> np.ndarray:
+    r = max(int(r), 1)
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+
+def _fill_holes(b: np.ndarray) -> np.ndarray:
+    b = b.astype(np.uint8)
+    h, w = b.shape
+    inv = b.copy()
+    cv2.floodFill(inv, np.zeros((h + 2, w + 2), np.uint8), (0, 0), 1)
+    return (b | (1 - inv)).astype(bool)
+
+
+def _largest(b: np.ndarray) -> np.ndarray:
+    n, lab, st, _ = cv2.connectedComponentsWithStats(b.astype(np.uint8))
+    if n <= 1:
+        return np.zeros_like(b, bool)
+    return lab == 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+
+
+def _limbus(m: np.ndarray, pu: np.ndarray, p: RoiParams):
+    region = (m | pu).astype(np.uint8)
+    region = cv2.morphologyEx(region, cv2.MORPH_OPEN, _disk(p.open_px))
+    region = _largest(region > 0).astype(np.uint8)
+    region = cv2.morphologyEx(region, cv2.MORPH_CLOSE, _disk(p.close_px))
+    region = _fill_holes(_largest(region > 0))
+    cnts, _ = cv2.findContours(region.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        return None, None
+    cnt = max(cnts, key=cv2.contourArea)
+    hull = cv2.convexHull(cnt)
+    if len(hull) < 5:
+        return None, None
+    ellipse = cv2.fitEllipse(hull)
+    limbus = np.zeros(m.shape, np.uint8)
+    cv2.ellipse(limbus, ellipse, 1, -1)
+    if p.limbus_dilate_px:
+        limbus = cv2.dilate(limbus, _disk(p.limbus_dilate_px))
+    return limbus > 0, ellipse
+
+
+def _pupil(img: np.ndarray | None, pu: np.ndarray, limbus: np.ndarray, ellipse, p: RoiParams) -> np.ndarray:
+    (cx, cy), (ew, eh), _ = ellipse
+    n, lab, st, cen = cv2.connectedComponentsWithStats((pu & limbus).astype(np.uint8))
+    if n <= 1:
+        return np.zeros_like(pu, bool)
+    r = max(min(ew, eh) / 2, 1)
+    dist = np.hypot(cen[1:, 0] - cx, cen[1:, 1] - cy) / r
+    area = st[1:, cv2.CC_STAT_AREA] / max(limbus.sum(), 1)
+    # The pupil is the most *central* candidate. Darkness alone is not enough: iris holes
+    # (e.g. iridectomy) are as dark as the pupil, so it is only a weak tie-breaker.
+    score = dist + 1.0 * (area < 0.005)
+    if img is not None:
+        iris_med = float(np.median(img[limbus & ~pu]))
+        dark = np.array([np.percentile(img[lab == k], 10) for k in range(1, n)], float)
+        score = score + 0.3 * dark / max(iris_med, 1)
+    k = 1 + int(np.argmin(score))
+    seed = lab == k
+
+    if img is not None:
+        seed_dark = float(np.percentile(img[seed], 10))  # the map is wider than the pupil
+        t = seed_dark + 0.5 * (iris_med - seed_dark)
+        dark_mask = (img <= t) & limbus
+        # include specular reflections inside the pupil: close + fill before connectivity
+        dark_mask = cv2.morphologyEx(dark_mask.astype(np.uint8), cv2.MORPH_CLOSE, _disk(p.pupil_close_px)) > 0
+        dark_mask = _fill_holes(dark_mask)
+        n2, lab2 = cv2.connectedComponents(dark_mask.astype(np.uint8))
+        ids = np.unique(lab2[seed & dark_mask])
+        ids = ids[ids > 0]
+        pupil_m = np.isin(lab2, ids) if ids.size else seed
+        # never let the pupil grow far beyond the network's seed (dark lesions touching it)
+        grow_limit = cv2.dilate(seed.astype(np.uint8), _disk(max(int(0.08 * r), 3))) > 0
+        pupil_m &= grow_limit
+        # cut thin dark structures attached to the pupil (radial lesions, lashes)
+        r_open = max(int(0.04 * r), 2)
+        opened = cv2.morphologyEx(pupil_m.astype(np.uint8), cv2.MORPH_OPEN, _disk(r_open)) > 0
+        n3, lab3 = cv2.connectedComponents(opened.astype(np.uint8))
+        near_seed = cv2.dilate(seed.astype(np.uint8), _disk(r_open)) > 0
+        ids = np.unique(lab3[opened & near_seed])
+        ids = ids[ids > 0]
+        if ids.size:
+            pupil_m = np.isin(lab3, ids)
+    else:
+        pupil_m = seed
+    pupil_m = cv2.morphologyEx(pupil_m.astype(np.uint8), cv2.MORPH_CLOSE, _disk(p.pupil_close_px)) > 0
+    pupil_m = _fill_holes(pupil_m)
+    if p.pupil_dilate_px:
+        pupil_m = cv2.dilate(pupil_m.astype(np.uint8), _disk(p.pupil_dilate_px)) > 0
+    return pupil_m
+
+
+def _eyelid(img, m, annulus, limbus, ellipse, p: RoiParams) -> np.ndarray:
+    (cx, cy), _, _ = ellipse
+    iris_closed = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_CLOSE, _disk(3)) > 0
+    non_iris = annulus & ~iris_closed
+    ring = limbus & ~(cv2.erode(limbus.astype(np.uint8), _disk(2)) > 0)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(non_iris.astype(np.uint8))
+    iris_med = float(np.median(img[annulus & iris_closed])) if img is not None else None
+    out = np.zeros_like(m, bool)
+    touching = set(np.unique(lab[ring & non_iris]).tolist()) - {0}
+    for k in touching:
+        if st[k, cv2.CC_STAT_AREA] < p.eyelid_min_area:
+            continue
+        ang = np.degrees(np.arctan2(abs(cen[k, 0] - cx), abs(cen[k, 1] - cy)))  # 0 = straight up/down
+        if ang > p.eyelid_sector_deg:
+            continue
+        if img is not None and np.mean(img[lab == k]) < iris_med + p.eyelid_brighter:
+            continue  # darker than iris -> more likely a lesion than skin
+        out |= lab == k
+    return out
+
+
+def build_iris_roi(mask: np.ndarray, pupil: np.ndarray, image: np.ndarray | None = None,
+                   params: RoiParams | None = None) -> dict:
+    """``mask`` / ``pupil``: IrisParseNet maps in [0, 1] (or 0-255); ``image``: grayscale input
+    (strongly recommended, used to separate the pupil from dark lesions).
+
+    Returns bool masks ``roi``, ``annulus``, ``limbus``, ``pupil``, ``eyelid`` and ``ellipse``
+    (OpenCV ``((cx, cy), (w, h), angle)``, or ``None`` if nothing usable was found)."""
+    p = params or RoiParams()
+    scale = 255.0 if max(float(mask.max()), float(pupil.max())) > 1.0 else 1.0
+    m = mask / scale > p.thr
+    pu = pupil / scale > p.thr
+    img = None if image is None else (image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+    empty = np.zeros_like(m, bool)
+
+    limbus, ellipse = _limbus(m, pu, p)
+    if limbus is None:
+        return {"roi": empty, "annulus": empty, "limbus": empty, "pupil": empty, "eyelid": empty, "ellipse": None}
+    pupil_m = _pupil(img, pu, limbus, ellipse, p)
+    annulus = limbus & ~pupil_m
+    eyelid = _eyelid(img, m, annulus, limbus, ellipse, p) if p.remove_eyelid else empty
+    return {"roi": annulus & ~eyelid, "annulus": annulus, "limbus": limbus, "pupil": pupil_m,
+            "eyelid": eyelid, "ellipse": ellipse}
