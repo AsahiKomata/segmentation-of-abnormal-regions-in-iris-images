@@ -9,11 +9,16 @@ cases are used every time, so the panel's step slider shows how predictions evol
 nnU-Net only finds trainers inside its own package, so copy this file into
 ``nnunetv2/training/nnUNetTrainer/variants/`` (the Colab notebook does this) and train with
 e.g. ``-tr nnUNetTrainerWandbImages_100epochs``.
+
+It also saves ``checkpoint_latest.pth`` every ``save_every_epochs`` (10) epochs instead of 50,
+so a dropped Colab session loses at most 10 epochs, and makes W&B resume work on Google Drive
+(which cannot hold the ``wandb/latest-run`` symlink nnU-Net reads the run id from).
 """
 
 from __future__ import annotations
 
 import json
+import os
 
 import numpy as np
 import torch
@@ -25,12 +30,37 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
     log_images_every = 10
     n_lesion_cases = 6
     n_healthy_cases = 2
+    save_every_epochs = 10
 
     def __init__(self, plans: dict, configuration: str, fold: int, dataset_json: dict,
                  device: torch.device = torch.device("cuda")):
+        if plans.get("continue_training", False):
+            self._prepare_wandb_resume(plans, configuration, fold)
         super().__init__(plans, configuration, fold, dataset_json, device)
+        self.save_every = self.save_every_epochs
         self._vis_cases = None  # list of (case, image CHW float32, label HW uint8)
         self._name_wandb_run()
+
+    def _prepare_wandb_resume(self, plans: dict, configuration: str, fold: int):
+        """nnU-Net finds the run to resume via ``wandb/latest-run/run-<id>.wandb``. Google Drive
+        cannot store symlinks, so recreate that entry (an empty marker file) from the id saved in
+        ``wandb_run.json``. Does nothing if latest-run is already there."""
+        results = os.environ.get("nnUNet_results")
+        if not results:
+            return
+        out = os.path.join(results, plans["dataset_name"],  # same as nnUNetTrainer.output_folder
+                           f"{self.__class__.__name__}__{plans['plans_name']}__{configuration}",
+                           f"fold_{fold}")
+        info_p = os.path.join(out, "wandb_run.json")
+        latest = os.path.join(out, "wandb", "latest-run")
+        if not os.path.isfile(info_p) or os.path.exists(latest):
+            return
+        if os.path.islink(latest):  # dangling symlink
+            os.remove(latest)
+        with open(info_p) as f:
+            run_id = json.load(f)["id"]
+        os.makedirs(latest, exist_ok=True)
+        open(os.path.join(latest, f"run-{run_id}.wandb"), "a").close()
 
     # ------------------------------------------------------------------ helpers
     def _name_wandb_run(self):
