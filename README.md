@@ -191,6 +191,26 @@ missed and hit region (texture visible under the outline) and `regions.csv`; kee
 `nnunet_eval.py --min-gt-px 3` leaves GT regions under 3 px (label fragments) out of the
 lesion-region counts; use the same value for every method compared.
 
+### Obstruction category (separate dataset, not mixed with Tissue)
+
+Same pipeline on `Obstruction_GT` (223 images, 31 subjects; lesions about 5x larger than Tissue,
+often over the pupil or reaching the sclera, so no `iris_mask` restriction or lesion paste here).
+Healthy eyes as in Dataset002; subject-wise folds keep both eyes of a subject together (17
+obstruction subjects have their other eye among the healthy ones). W&B runs are tagged `obs-`.
+
+```bash
+python scripts/irisparsenet_infer.py --prototxt weights/irisparsenet/deploy_casia.prototxt \
+  --weights weights/irisparsenet/irisparsenet_casia.pth --images <Obstruction_GT>/Obstructions \
+  --out outputs/irisparsenet_casia_obstruction --scales 1.0
+python scripts/make_iris_roi.py --pred outputs/irisparsenet_casia_obstruction/scale_1 \
+  --images <Obstruction_GT>/Obstructions --gt <Obstruction_GT>/Mask --out outputs/iris_roi_obstruction
+python scripts/crop_iris.py --limbus outputs/iris_roi_obstruction/limbus.csv --half 160 \
+  --src image=<Obstruction_GT>/Obstructions --src mask=<Obstruction_GT>/Mask \
+  --src roi=outputs/iris_roi_obstruction/roi --out outputs/crop512_obstruction
+python scripts/to_nnunet.py --crops outputs/crop512_obstruction --crops outputs/crop512_healthy \
+  --id 5 --name IrisObstructionHealthy --raw $nnUNet_raw --preprocessed $nnUNet_preprocessed --folds 5
+```
+
 ### Analysis region: iris without eyelids, pupil removed as a fitted ellipse
 
 `make_iris_roi.py` also writes `iris_open/`: the limbus circle minus the eyelid caps (convex-hull
