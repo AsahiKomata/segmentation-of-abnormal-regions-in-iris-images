@@ -114,6 +114,18 @@ python scripts/subject_profile.py --out ~/iris_abnseg/subject_profile \
   --results $R/nnUNetTrainerWandbImagesTversky_100epochs__nnUNetPlans__2d $R/nnUNetTrainerWandbImages_100epochs__nnUNetPlans__2d
 ```
 
+### Anomaly detection trained on healthy eyes (PatchCore)
+
+`scripts/patchcore.py`: ImageNet WideResNet-50 features (frozen), memory bank of patch features of
+healthy eyes from the training folds (subjects without any lesion), coreset subsampling, nearest
+neighbour distance as anomaly score. Same subject-wise folds as nnU-Net; predictions kept inside
+the iris circle; threshold = percentile of healthy-eye pixel scores, chosen leave-one-fold-out.
+Reports pixel / image AUROC, the nnU-Net metrics and a per-subject table.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python scripts/patchcore.py --out ~/iris_abnseg/patchcore --wandb
+```
+
 ## Setup
 
 Use a native arm64 Python on Apple Silicon (an x86 Python under Rosetta gets an old
