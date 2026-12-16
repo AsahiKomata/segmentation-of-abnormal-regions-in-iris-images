@@ -54,19 +54,21 @@ def overlay_rgb(gray: np.ndarray, gt: np.ndarray, pred: np.ndarray, alpha: float
     return rgb.clip(0, 255).astype(np.uint8)
 
 
-def setting_label(trainer_name: str) -> str:
+def setting_label(trainer_name: str, dataset_name: str = "") -> str:
     """Short name of a trainer's setting for W&B run names: ``baseline-100ep``, ``tversky-100ep``,
-    ``fg66-1000ep``, ``tversky-fg66-100ep``; other trainers keep their class name."""
+    ``fg66-1000ep``, ``tversky-fg66-100ep``; other trainers keep their class name. ``anom-`` in front
+    for the datasets with the PatchCore anomaly-map channel (scripts/patchcore_channel.py)."""
     prefix = "nnUNetTrainerWandbImages"
+    tag = "anom-" if "Anomaly" in dataset_name else ""
     if not trainer_name.startswith(prefix):
-        return trainer_name
+        return tag + trainer_name
     rest = trainer_name[len(prefix):]
     epochs = "1000"
     if rest.endswith("epochs") and "_" in rest:
         rest, ep = rest.rsplit("_", 1)
         epochs = ep[:-len("epochs")]
     parts = [p for p in ("Tversky", "FG66") if p in rest]
-    return "-".join([p.lower() for p in parts] or ["baseline"]) + f"-{epochs}ep"
+    return tag + "-".join([p.lower() for p in parts] or ["baseline"]) + f"-{epochs}ep"
 
 
 class TverskyLoss(nn.Module):
@@ -172,7 +174,7 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
         if lg is None or self.local_rank != 0:
             return
         run = lg.run
-        label = setting_label(self.__class__.__name__)
+        label = setting_label(self.__class__.__name__, self.plans_manager.dataset_name)
         name = run.name or run.id
         if not name.startswith(f"fold{self.fold}"):
             name = f"fold{self.fold}-{name}"
@@ -181,6 +183,7 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
         run.name = name
         run.tags = tuple(sorted(set(run.tags or ()) | {f"fold{self.fold}", self.__class__.__name__, label}))
         run.config.update({"fold": self.fold, "trainer": self.__class__.__name__, "setting": label,
+                           "dataset": self.plans_manager.dataset_name,
                            "loss": "tversky+ce" if self.tversky_alpha_beta else "dice+ce",
                            "tversky_alpha_beta": list(self.tversky_alpha_beta or ()),
                            "oversample_foreground_percent": self.oversample_foreground_percent},

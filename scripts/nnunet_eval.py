@@ -7,6 +7,7 @@ for running on a server. Paths come from the nnUNet_raw / nnUNet_results environ
     python scripts/nnunet_eval.py --folds 0 1 --no-wandb # print only
     python scripts/nnunet_eval.py --trainer nnUNetTrainerWandbImages_100epochs \
         nnUNetTrainerWandbImagesTversky_100epochs          # several settings + comparison table
+    python scripts/nnunet_eval.py --dataset 'Dataset01{fold}_IrisAnomalyFold{fold}'  # one dataset per fold
 
 Evaluation (per fold and pooled over folds): lesion Dice / recall / precision pooled over lesion
 pixels, healthy false-positive rate, and lesion-level detection: each connected GT region counts
@@ -34,17 +35,19 @@ MAX_IMAGES = 32  # healthy false-positive images shown per fold (worst first)
 VIEW = 320  # centre crop shown in W&B (crop_iris.py --half 160 -> 320x320 of real image)
 
 
-def setting_label(trainer_name):
-    """same as in nnUNetTrainerWandbImages.py: baseline-100ep, tversky-100ep, tversky-fg66-1000ep, ..."""
+def setting_label(trainer_name, dataset_name=""):
+    """same as in nnUNetTrainerWandbImages.py: baseline-100ep, tversky-100ep, tversky-fg66-1000ep, ...;
+    ``anom-`` in front for the datasets with the PatchCore anomaly-map channel"""
     prefix = "nnUNetTrainerWandbImages"
+    tag = "anom-" if "Anomaly" in dataset_name else ""
     if not trainer_name.startswith(prefix):
-        return trainer_name
+        return tag + trainer_name
     rest, epochs = trainer_name[len(prefix):], "1000"
     if rest.endswith("epochs") and "_" in rest:
         rest, ep = rest.rsplit("_", 1)
         epochs = ep[:-len("epochs")]
     parts = [p for p in ("Tversky", "FG66") if p in rest]
-    return "-".join([p.lower() for p in parts] or ["baseline"]) + f"-{epochs}ep"
+    return tag + "-".join([p.lower() for p in parts] or ["baseline"]) + f"-{epochs}ep"
 
 
 def overlay_rgb(gray, gt, pred, alpha=0.5):
@@ -157,12 +160,14 @@ def log_fold(wandb, args, base, fold, m, rows):
     run.finish()
 
 
-def run_eval(args, base, raw, wandb):
-    subjects = json.load(open(f"{raw}/case_subjects.json"))
+def run_eval(args, paths, wandb):
+    """paths(fold) -> (results folder of the trainer, raw dataset folder) of that fold"""
+    subjects = json.load(open(f"{paths(args.folds[0])[1]}/case_subjects.json"))
     all_tp = all_fp = all_fn = 0
     summary = []
     print(f"== evaluation of {args.label} (threshold 0.5, nnU-Net's own predictions)")
     for fold in args.folds:
+        base, raw = paths(fold)
         if not glob.glob(f"{base}/fold_{fold}/validation/*.png"):
             print("fold", fold, "has no validation predictions yet")
             continue
@@ -233,9 +238,9 @@ def add(cs):
     return {k: sum(c[k] for c in cs) for k in cs[0]}
 
 
-def run_sweep(args, base, raw, wandb):
-    per_fold = {f: fold_counts(base, raw, f) for f in args.folds
-                if glob.glob(f"{base}/fold_{f}/validation/*.npz")}
+def run_sweep(args, paths, wandb):
+    per_fold = {f: fold_counts(*paths(f), f) for f in args.folds
+                if glob.glob(f"{paths(f)[0]}/fold_{f}/validation/*.npz")}
     print(f"\n== threshold sweep of {args.label}")
     if not per_fold:
         print("no validation probabilities (*.npz) yet: train with --npz")
@@ -321,7 +326,9 @@ def compare(results, args, wandb):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dataset", default="Dataset002_IrisTissueHealthy")
+    ap.add_argument("--dataset", default="Dataset002_IrisTissueHealthy",
+                    help="dataset name; may contain {fold} for one dataset per fold, e.g. "
+                         "'Dataset01{fold}_IrisAnomalyFold{fold}' (scripts/patchcore_channel.py)")
     ap.add_argument("--trainer", nargs="+", default=["nnUNetTrainerWandbImages_100epochs"],
                     help="one or more trainers; with several, a comparison table is added")
     ap.add_argument("--plans", default="nnUNetPlans")
@@ -335,24 +342,29 @@ def main():
     args = ap.parse_args()
     trainers, group = args.trainer, args.group
 
-    raw = os.path.join(os.environ["nnUNet_raw"], args.dataset)
-    bases = {t: os.path.join(os.environ["nnUNet_results"], args.dataset, f"{t}__{args.plans}__{args.configuration}")
-             for t in trainers}
-    missing = [b for b in bases.values() if not os.path.isdir(b)]
-    if missing:
+    def ds(fold):  # --dataset may hold {fold}: one dataset per outer fold (patchcore_channel.py)
+        return args.dataset.format(fold=fold)
+
+    def make_paths(t):
+        return lambda fold: (os.path.join(os.environ["nnUNet_results"], ds(fold), f"{t}__{args.plans}__{args.configuration}"),
+                             os.path.join(os.environ["nnUNet_raw"], ds(fold)))
+    missing = sorted({make_paths(t)(f)[0] for t in trainers for f in args.folds if not os.path.isdir(make_paths(t)(f)[0])})
+    if missing and "{fold}" not in args.dataset:
         raise SystemExit("no results folder: " + ", ".join(missing))
+    for m in missing:
+        print("missing (fold not trained yet?):", m)
     wandb = None
     if not args.no_wandb:
         import wandb
     results = []
     for t in trainers:
-        args.trainer, args.label = t, setting_label(t)
-        args.group = group or f"nnunet-{args.configuration}-{t}"
-        r = run_eval(args, bases[t], raw, wandb)
+        args.trainer, args.label = t, setting_label(t, args.dataset)
+        args.group = group or f"nnunet-{args.configuration}-{'anom-' if 'Anomaly' in args.dataset else ''}{t}"
+        r = run_eval(args, make_paths(t), wandb)
         if r:
             results.append(r)
         if not args.no_sweep:
-            run_sweep(args, bases[t], raw, wandb)
+            run_sweep(args, make_paths(t), wandb)
     if len(results) > 1:
         compare(results, args, wandb)
 

@@ -128,6 +128,22 @@ CUDA_VISIBLE_DEVICES=1 python scripts/patchcore.py --out ~/iris_abnseg/patchcore
 CUDA_VISIBLE_DEVICES=1 python scripts/patchcore.py --mode local --out ~/iris_abnseg/patchcore_local --wandb
 ```
 
+### nnU-Net with the PatchCore anomaly map as a 2nd input channel
+
+`scripts/patchcore_channel.py` writes one nnU-Net dataset per outer fold k
+(`Dataset01k_IrisAnomalyFoldk`, channels: NIR image + anomaly map). No image's map comes from a
+memory bank that holds its own subject or a subject of fold k: training images of fold j use a bank
+of the folds other than j and k, validation images one of the folds other than k and k+1 (10 banks
+in all). The map channel is scaled by one number per outer fold and named `rgb_to_0_1`, so nnU-Net
+does not normalise it per image. Train only fold k on dataset 01k.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python scripts/patchcore_channel.py --work ~/iris_abnseg/patchcore_nested
+for k in 0 1 2 3 4; do nnUNetv2_plan_and_preprocess -d 01$k -c 2d --verify_dataset_integrity; done
+for k in 0 1 2 3 4; do CUDA_VISIBLE_DEVICES=1 nnUNetv2_train 01$k 2d $k -tr nnUNetTrainerWandbImages_100epochs --npz; done
+python scripts/nnunet_eval.py --dataset 'Dataset01{fold}_IrisAnomalyFold{fold}'
+```
+
 ## Setup
 
 Use a native arm64 Python on Apple Silicon (an x86 Python under Rosetta gets an old
