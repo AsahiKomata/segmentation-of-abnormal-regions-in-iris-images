@@ -67,7 +67,8 @@ def setting_label(trainer_name: str, dataset_name: str = "") -> str:
     ``fg66-1000ep``, ``tversky-fg66-100ep``; other trainers keep their class name. ``anom-`` in front
     for the datasets with the PatchCore anomaly-map channel (scripts/patchcore_channel.py)."""
     prefix = "nnUNetTrainerWandbImages"
-    tag = "anommask-" if "AnomalyMask" in dataset_name else "anom-" if "Anomaly" in dataset_name else ""
+    tag = ("anommask-" if "AnomalyMask" in dataset_name else "anom-" if "Anomaly" in dataset_name
+           else "paste-" if "Paste" in dataset_name else "")
     if not trainer_name.startswith(prefix):
         return tag + trainer_name
     rest = trainer_name[len(prefix):]

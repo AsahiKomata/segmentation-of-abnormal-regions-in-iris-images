@@ -154,6 +154,30 @@ for k in 0 1 2 3 4; do CUDA_VISIBLE_DEVICES=1 nnUNetv2_train 01$k 2d $k -tr nnUN
 python scripts/nnunet_eval.py --dataset 'Dataset01{fold}_IrisAnomalyFold{fold}'
 ```
 
+### Lesion copy-paste augmentation (leak-free, one dataset per outer fold)
+
+`scripts/lesion_paste.py` pastes the lesions of the training subjects of outer fold k into their
+healthy eyes and writes `Dataset03k_IrisPasteFoldk`: all real images unchanged plus about 180
+synthetic ones, added to the training split of fold k only (validation = real images only). Train
+only fold k on dataset 03k. Each lesion is moved around the limbus centre (same normalised radius
++- 0.08, rotated with its position so radial lesions stay radial), scaled 0.5-1.6x, made 0.5-1.3x
+as strong, and blended as a ratio to the inpainted background of its source through a feathered
+edge (it takes the new eye's brightness and texture, no hard paste edge). It must fall at least
+85 % inside the iris mask (`iris_mask`, made with `add_iris_mask.py`), not overlap another pasted
+lesion, and change the image by at least 5 grey levels on average (else re-drawn), so no label
+lies on an invisible lesion. Half of the synthetic images get the whole lesion set of one source
+image (e.g. many small ones together), the others 1-6 single lesions. All values were fixed by
+looking at the synthetic images only, not at any validation result. `--preview` writes contact
+sheets: they show irises, keep them local.
+
+```bash
+python scripts/lesion_paste.py --raw $nnUNet_raw/Dataset002_IrisTissueHealthy --out-raw $nnUNet_raw \
+  --preprocessed $nnUNet_preprocessed --first-id 30 --n-syn 200
+for k in 0 1 2 3 4; do nnUNetv2_plan_and_preprocess -d 03$k -c 2d --verify_dataset_integrity; done
+for k in 0 1 2 3 4; do CUDA_VISIBLE_DEVICES=1 nnUNetv2_train 03$k 2d $k -tr nnUNetTrainerWandbImagesTversky_100epochs --npz; done
+python scripts/nnunet_eval.py --dataset 'Dataset03{fold}_IrisPasteFold{fold}' --trainer nnUNetTrainerWandbImagesTversky_100epochs
+```
+
 ### Analysis region: iris without eyelids, pupil removed as a fitted ellipse
 
 `make_iris_roi.py` also writes `iris_open/`: the limbus circle minus the eyelid caps (convex-hull
