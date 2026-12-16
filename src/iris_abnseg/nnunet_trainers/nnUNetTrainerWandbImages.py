@@ -44,6 +44,19 @@ import torch
 from torch import nn
 
 from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
+
+try:  # nnU-Net's W&B logger re-sends its config on every start; on a resumed run (--c) W&B refuses
+    # to change a key that is already stored (e.g. "dataset", which an earlier version of this
+    # trainer overwrote with the dataset name), so allow the update.
+    from nnunetv2.training.logging import nnunet_logger as _nl
+
+    if hasattr(_nl, "WandbLogger"):
+        def _update_config(self, config: dict):
+            self.run.config.update(config, allow_val_change=True)
+
+        _nl.WandbLogger.update_config = _update_config
+except ImportError:
+    pass
 from nnunetv2.utilities.ddp_allgather import AllGatherGrad
 
 
@@ -273,7 +286,7 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
         run.name = name
         run.tags = tuple(sorted(set(run.tags or ()) | {f"fold{self.fold}", self.__class__.__name__, label}))
         run.config.update({"fold": self.fold, "trainer": self.__class__.__name__, "setting": label,
-                           "dataset": self.plans_manager.dataset_name,
+                           "dataset_name": self.plans_manager.dataset_name,
                            "loss": "tversky+ce" if self.tversky_alpha_beta else "dice+ce",
                            "tversky_alpha_beta": list(self.tversky_alpha_beta or ()),
                            "cc_dice_ce_weight": self.cc_weight,
