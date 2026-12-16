@@ -29,8 +29,9 @@ Example (server, one GPU):
   python scripts/patchcore.py --out ~/iris_abnseg/patchcore --folds 0 1 2 3 4
   # or split:  CUDA_VISIBLE_DEVICES=1 ... --folds 0 1 2 --no-eval ; CUDA_VISIBLE_DEVICES=0 ... --folds 3 4
   #            then  python scripts/patchcore.py --out ~/iris_abnseg/patchcore --eval-only
-Sheets of lesion images (image | anomaly map | thresholded prediction) are written for viewing:
-they show irises, keep them local.
+Sheets of lesion images and of the healthy images with most false positives (image | anomaly map |
+thresholded prediction) are written for viewing: they show irises, keep them local. fp_frequency.png
+and the zone table in summary.md show where the false positives on healthy eyes are.
 """
 
 from __future__ import annotations
@@ -91,7 +92,7 @@ def load_dataset(raw: Path, crop_params, limbus_r, roi_scale):
         gt = centre(cv2.imread(lp, cv2.IMREAD_GRAYSCALE)) > 0
         roi = dist <= roi_scale * radius.get(case, limbus_r)  # predictions are kept inside it only
         data[case] = dict(img=img, gt=gt, gt_outside=int((gt & ~roi).sum()), roi=roi,
-                          subject=subjects.get(case, case[:4]))
+                          radius=radius.get(case, limbus_r), subject=subjects.get(case, case[:4]))
     fold_of = {c: k for k, f in enumerate(splits) for c in f["val"]}
     lesion_subjects = {d["subject"] for d in data.values() if d["gt"].any()}
     return data, splits, fold_of, lesion_subjects
@@ -382,9 +383,16 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
     (out / "summary.md").write_text(text)
     print(text)
 
+    if rows:
+        loc_lines = fp_locations(out, data, maps, healthy_cases, thr_of)
+        text += "\n" + "\n".join(loc_lines) + "\n"
+        (out / "summary.md").write_text(text)
+        print("\n".join(loc_lines))
     if args.sheets:
         log("writing sheets")
         write_sheets(out, data, maps, lesion_cases, thr_of if rows else None)
+        if rows:
+            write_healthy_sheet(out, data, maps, healthy_cases, thr_of)
 
     if wandb_mod:
         run = wandb_mod.init(project=args.project, entity=args.entity or None, group="patchcore",
@@ -406,6 +414,86 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
         print(f"W&B -> {run.url}")
 
 
+REFLECTION_GREY, REFLECTION_PX = 230, 5  # fixed: pixels within 5 px of a grey level >= 230 = reflection
+
+
+def fp_locations(out, data, maps, healthy_cases, thr_of):
+    """where the false positives on healthy eyes are: share of FP pixels per zone vs share of iris area,
+    and fp_frequency.png (how often each pixel is predicted over the healthy eyes; no iris image in it)"""
+    zones = ["reflection (<=5 px from grey >= 230)", "upper band (> 0.5 r above centre)",
+             "lower band (> 0.5 r below centre)", "outer ring (r > 0.9 limbus r)", "inner disc (r < 0.45 limbus r)"]
+    fp_px, area_px = np.zeros(len(zones)), np.zeros(len(zones))
+    tot_fp = tot_area = 0
+    freq = np.zeros((VIEW, VIEW), np.float64)
+    yy, xx = np.mgrid[:VIEW, :VIEW]
+    c0 = (VIEW - 1) / 2
+    dist = np.hypot(yy - c0, xx - c0)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * REFLECTION_PX + 1,) * 2)
+    for c in healthy_cases:
+        d, m = data[c], maps[c]
+        pred = predict(m, d["roi"], thr_of[c])
+        freq += pred
+        r = d["radius"]
+        refl = cv2.dilate((d["img"] >= REFLECTION_GREY).astype(np.uint8), kernel).astype(bool)
+        masks = [refl, yy < c0 - 0.5 * r, yy > c0 + 0.5 * r, dist > 0.9 * r, dist < 0.45 * r]
+        for i, z in enumerate(masks):
+            fp_px[i] += (pred & z).sum()
+            area_px[i] += (d["roi"] & z).sum()
+        tot_fp += pred.sum()
+        tot_area += d["roi"].sum()
+    lines = ["## Where the false positives on healthy eyes are", "",
+             f"{len(healthy_cases)} healthy images, {int(tot_fp)} false-positive pixels. A zone holding much more of the "
+             "false positives than of the iris area attracts them (zones overlap).", "",
+             "| zone | share of FP pixels | share of iris area | ratio |", "|---|---|---|---|"]
+    for z, f, a in zip(zones, fp_px, area_px):
+        sf, sa = ratio(f, tot_fp), ratio(a, tot_area)
+        lines.append(f"| {z} | {sf:.3f} | {sa:.3f} | {ratio(sf, sa):.2f} |")
+    freq /= max(len(healthy_cases), 1)
+    img = cv2.applyColorMap((np.clip(freq / max(freq.max(), 1e-8), 0, 1) * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
+    r = int(round(np.median([data[c]["radius"] for c in healthy_cases])))
+    cv2.circle(img, (VIEW // 2, VIEW // 2), r, (255, 255, 255), 1)
+    img = cv2.resize(img, (640, 640), interpolation=cv2.INTER_NEAREST)
+    cv2.putText(img, f"FP frequency on healthy eyes (max {freq.max():.2f}); circle = median limbus", (8, 22),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.imwrite(str(out / "fp_frequency.png"), img)
+    lines += ["", "fp_frequency.png: share of healthy images predicted at each pixel (no iris image in it)."]
+    return lines
+
+
+def tile_row(d, m, lo, hi, pred=None, size=200):
+    rgb = np.repeat(d["img"][..., None], 3, 2)
+    a = rgb.copy()
+    cnts, _ = cv2.findContours(d["gt"].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cv2.drawContours(a, cnts, -1, (255, 0, 0), 1)
+    heat = np.clip((m - lo) / (hi - lo + 1e-8), 0, 1)
+    heat = cv2.applyColorMap((heat * 255).astype(np.uint8), cv2.COLORMAP_JET)[..., ::-1].copy()
+    heat[~d["roi"]] //= 3
+    cv2.drawContours(heat, cnts, -1, (255, 255, 255), 1)
+    row = [a, heat]
+    if pred is not None:
+        o = rgb.astype(np.float32)
+        for msk, col in ((d["gt"] & ~pred, (255, 0, 0)), (pred & ~d["gt"], (0, 0, 255)), (d["gt"] & pred, (0, 255, 0))):
+            o[msk] = 0.5 * o[msk] + 0.5 * np.array(col, np.float32)
+        row.append(o.clip(0, 255).astype(np.uint8))
+    return np.concatenate([cv2.resize(t, (size, size), interpolation=cv2.INTER_AREA) for t in row], 1)
+
+
+def write_healthy_sheet(out, data, maps, healthy_cases, thr_of, n=30):
+    """healthy images with the largest false-positive area: [image | anomaly map | FP in blue]"""
+    preds = {c: predict(maps[c], data[c]["roi"], thr_of[c]) for c in healthy_cases}
+    worst = sorted((c for c in healthy_cases if preds[c].any()), key=lambda c: -preds[c].sum())[:n]
+    if not worst:
+        return
+    lo = min(float(np.percentile(maps[c][data[c]["roi"]], 1)) for c in worst)
+    hi = max(float(maps[c][data[c]["roi"]].max()) for c in worst)
+    tiles = [tile_row(data[c], maps[c], lo, hi, preds[c]) for c in worst]
+    cols = 2  # two image triplets per row
+    rows = [np.concatenate(tiles[i:i + cols] + [np.full_like(tiles[0], 255)] * (cols - len(tiles[i:i + cols])), 1)
+            for i in range(0, len(tiles), cols)]
+    cv2.imwrite(str(out / "sheet_healthy_fp.jpg"), cv2.cvtColor(np.concatenate(rows, 0), cv2.COLOR_RGB2BGR),
+                [cv2.IMWRITE_JPEG_QUALITY, 88])
+
+
 def write_sheets(out, data, maps, lesion_cases, thr_of, size=200):
     """per lesion subject: rows of [image + GT outline | anomaly map | prediction overlay]"""
     by_subj = defaultdict(list)
@@ -414,25 +502,8 @@ def write_sheets(out, data, maps, lesion_cases, thr_of, size=200):
     for s, cs in by_subj.items():
         lo = min(float(np.percentile(maps[c][data[c]["roi"]], 1)) for c in cs)
         hi = max(float(maps[c][data[c]["roi"]].max()) for c in cs)
-        tiles = []
-        for c in cs:
-            d, m = data[c], maps[c]
-            rgb = np.repeat(d["img"][..., None], 3, 2)
-            a = rgb.copy()
-            cnts, _ = cv2.findContours(d["gt"].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-            cv2.drawContours(a, cnts, -1, (255, 0, 0), 1)
-            heat = np.clip((m - lo) / (hi - lo + 1e-8), 0, 1)
-            heat = cv2.applyColorMap((heat * 255).astype(np.uint8), cv2.COLORMAP_JET)[..., ::-1].copy()
-            heat[~d["roi"]] //= 3
-            cv2.drawContours(heat, cnts, -1, (255, 255, 255), 1)
-            row = [a, heat]
-            if thr_of:
-                pred = predict(m, d["roi"], thr_of[c])
-                o = rgb.astype(np.float32)
-                for msk, col in ((d["gt"] & ~pred, (255, 0, 0)), (pred & ~d["gt"], (0, 0, 255)), (d["gt"] & pred, (0, 255, 0))):
-                    o[msk] = 0.5 * o[msk] + 0.5 * np.array(col, np.float32)
-                row.append(o.clip(0, 255).astype(np.uint8))
-            tiles.append(np.concatenate([cv2.resize(t, (size, size), interpolation=cv2.INTER_AREA) for t in row], 1))
+        tiles = [tile_row(data[c], maps[c], lo, hi, predict(maps[c], data[c]["roi"], thr_of[c]) if thr_of else None, size)
+                 for c in cs]
         sheet = np.concatenate(tiles, 0)
         cv2.imwrite(str(out / f"sheet_{s}.jpg"), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])
 
