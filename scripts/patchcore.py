@@ -208,15 +208,10 @@ def auroc(pos, neg):
     pos, neg = np.asarray(pos, np.float64), np.asarray(neg, np.float64)
     if not len(pos) or not len(neg):
         return float("nan")
-    allv = np.concatenate([pos, neg])
-    order = allv.argsort(kind="mergesort")
-    ranks = np.empty(len(allv))
-    sv = allv[order]
-    # average ranks for ties
-    idx = np.r_[0, np.flatnonzero(np.diff(sv)) + 1, len(sv)]
-    for a, b in zip(idx[:-1], idx[1:]):
-        ranks[order[a:b]] = (a + b + 1) / 2
-    return float((ranks[:len(pos)].sum() - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg)))
+    uniq, inv, counts = np.unique(np.concatenate([pos, neg]), return_inverse=True, return_counts=True)
+    avg_rank = np.cumsum(counts) - (counts - 1) / 2  # average 1-based rank of each distinct value (ties)
+    r_pos = avg_rank[inv[:len(pos)]].sum()
+    return float((r_pos - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg)))
 
 
 def ratio(a, b):
@@ -300,8 +295,13 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
 
     # thresholded, leave-one-fold-out
     hp = {k: healthy_pixels(by_fold[k], data, maps) for k in folds}
-    def thr_from(ref_folds, p):
-        return float(np.percentile(np.concatenate([hp[j] for j in ref_folds]), p))
+    thr_cache = {}
+    def thr_from(ref_folds, p):  # percentile p of the healthy pixels of ref_folds (cached: few distinct sets)
+        key = tuple(sorted(ref_folds))
+        if key not in thr_cache:
+            thr_cache[key] = np.concatenate([hp[j] for j in key])
+            thr_cache[key, "pct"] = dict(zip(PERCENTILES, np.percentile(thr_cache[key], PERCENTILES)))
+        return float(thr_cache[key, "pct"][p])
     sweep = []
     for p in PERCENTILES:  # each fold's threshold = percentile p of the other folds' healthy pixels
         thr_of = {c: thr_from([j for j in folds if j != fold_of[c]] or folds, p) for c in cases}
