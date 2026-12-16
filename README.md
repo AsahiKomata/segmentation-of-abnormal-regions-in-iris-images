@@ -103,6 +103,17 @@ Variants against under-segmentation (values fixed in advance; `_100epochs` or fu
 (`tversky-100ep-fold0-...`). Pass several `--trainer` names to `nnunet_eval.py` to get a comparison
 table (also logged to W&B as `compare-...`).
 
+Why some folds fail: `scripts/subject_profile.py` puts each lesion subject next to all the others
+(= the training side of its fold): region size, position, contrast, texture, edge strength, image
+brightness and sharpness, as percentiles, plus found / missed regions per trainer and one contact
+sheet per subject. No training needed. The sheets show iris images: keep them local.
+
+```bash
+R=$nnUNet_results/Dataset002_IrisTissueHealthy
+python scripts/subject_profile.py --out ~/iris_abnseg/subject_profile \
+  --results $R/nnUNetTrainerWandbImagesTversky_100epochs__nnUNetPlans__2d $R/nnUNetTrainerWandbImages_100epochs__nnUNetPlans__2d
+```
+
 ## Setup
 
 Use a native arm64 Python on Apple Silicon (an x86 Python under Rosetta gets an old
