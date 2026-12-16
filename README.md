@@ -124,6 +124,8 @@ Reports pixel / image AUROC, the nnU-Net metrics and a per-subject table.
 
 ```bash
 CUDA_VISIBLE_DEVICES=1 python scripts/patchcore.py --out ~/iris_abnseg/patchcore --wandb
+# position-aware variant: each patch is compared only with normal patches within 32 px of its position
+CUDA_VISIBLE_DEVICES=1 python scripts/patchcore.py --mode local --out ~/iris_abnseg/patchcore_local --wandb
 ```
 
 ## Setup

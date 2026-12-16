@@ -17,6 +17,13 @@ Here, per fold of the nnU-Net subject-wise split (splits_final.json):
     lesion parts outside the circle count as missed, as in scripts/nnunet_eval.py;
   * maps are saved, so folds can run separately (e.g. on two GPUs) and be evaluated together.
 
+--mode local (position-aware variant, not in the paper): the crops are centred on the limbus, so a
+grid cell is roughly the same place of the eye in every image. Each test patch is compared only with
+the normal patches whose cell is within --pos-radius px (default 32 px, about a quarter of the limbus
+radius; fixed in advance) of its own, in every normal image. The upper rim is then judged against
+upper rims (eyelids, eyelashes), the pupil margin against pupil margins. The full bank is kept
+(no coreset); one window of ~200 images x 13 x 13 cells is searched per cell.
+
 Evaluation (after the folds; --eval-only to redo it):
   threshold-free: pixel AUROC inside the iris on lesion images (pooled and per subject),
                   image AUROC lesion vs healthy (max score of the map);
@@ -175,31 +182,65 @@ def nn_distance(q, bank, chunk=4096):
     return torch.cat(out)
 
 
+def to_map(grid):
+    """patch score grid (h x w tensor) -> VIEW x VIEW anomaly map, upsampled and Gaussian-smoothed"""
+    s = F.interpolate(grid[None, None].float(), size=(VIEW, VIEW), mode="bilinear", align_corners=False)
+    k = int(2 * round(4 * SIGMA) + 1)
+    return cv2.GaussianBlur(s[0, 0].cpu().numpy(), (k, k), SIGMA)
+
+
 def score_map(feat, bank, device):
     h, w, d = feat.shape
-    s = nn_distance(feat.reshape(-1, d).float().to(device), bank).reshape(1, 1, h, w)
-    s = F.interpolate(s, size=(VIEW, VIEW), mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
-    k = int(2 * round(4 * SIGMA) + 1)
-    return cv2.GaussianBlur(s, (k, k), SIGMA)
+    return to_map(nn_distance(feat.reshape(-1, d).float().to(device), bank).reshape(h, w))
+
+
+def local_score_grids(queries, bank, r):
+    """position-aware PatchCore: each test patch at grid cell (i, j) is compared only with the normal
+    patches whose cell lies within r cells (Chebyshev) of (i, j), in every normal image.
+    queries: M x h x w x d, bank: N x h x w x d (same device). Returns M x h x w distances."""
+    m, h, w, d = queries.shape
+    out = torch.empty(m, h, w, device=queries.device)
+    for i in range(h):
+        i0, i1 = max(0, i - r), min(h, i + r + 1)
+        for j in range(w):
+            j0, j1 = max(0, j - r), min(w, j + r + 1)
+            cand = bank[:, i0:i1, j0:j1].reshape(-1, d).float()
+            out[:, i, j] = nn_distance(queries[:, i, j].float(), cand, chunk=m)
+    return out
 
 
 def run_fold(k, args, data, splits, lesion_subjects, feats, device):
     train, val = splits[k]["train"], splits[k]["val"]
     normal = [c for c in train if c in data and not data[c]["gt"].any() and data[c]["subject"] not in lesion_subjects]
+    val = [c for c in val if c in data]
     t0 = time.time()
-    bank = torch.cat([feats[c].reshape(-1, feats[c].shape[-1]) for c in normal])
-    full = len(bank)
-    bank = coreset(bank, args.coreset, device).float().to(device)
-    t1 = time.time()
-    maps = {c: score_map(feats[c], bank, device) for c in val if c in data}
+    if args.mode == "local":  # full bank kept per position, no coreset
+        bank = torch.stack([feats[c] for c in normal]).to(device)  # N x h x w x d (float16)
+        full = bank.shape[0] * bank.shape[1] * bank.shape[2]
+        r = round(args.pos_radius / (VIEW / bank.shape[1]))
+        t1 = time.time()
+        maps = {}
+        for i in range(0, len(val), 32):
+            cs = val[i:i + 32]
+            grids = local_score_grids(torch.stack([feats[c] for c in cs]).to(device), bank, r)
+            maps.update({c: to_map(g) for c, g in zip(cs, grids)})
+        kept = full
+        print(f"fold {k}: position window +-{r} cells (+-{r * VIEW / bank.shape[1]:.0f} px of the iris crop)")
+    else:
+        bank = torch.cat([feats[c].reshape(-1, feats[c].shape[-1]) for c in normal])
+        full = len(bank)
+        bank = coreset(bank, args.coreset, device).float().to(device)
+        kept = len(bank)
+        t1 = time.time()
+        maps = {c: score_map(feats[c], bank, device) for c in val}
     t2 = time.time()
     fold_dir = Path(args.out) / f"fold_{k}"
     fold_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(fold_dir / "maps.npz", **{c: m.astype(np.float16) for c, m in maps.items()})
-    info = dict(fold=k, normal_images=len(normal), bank_full=full, bank=len(bank),
+    info = dict(fold=k, mode=args.mode, normal_images=len(normal), bank_full=full, bank=kept,
                 coreset_s=round(t1 - t0, 1), scoring_s=round(t2 - t1, 1), val=len(maps))
     json.dump(info, open(fold_dir / "info.json", "w"), indent=1)
-    print(f"fold {k}: bank {full} -> {len(bank)} patches from {len(normal)} healthy images "
+    print(f"fold {k}: bank {full} -> {kept} patches from {len(normal)} healthy images "
           f"({info['coreset_s']} s), scored {len(maps)} images ({info['scoring_s']} s)")
 
 
@@ -281,7 +322,8 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
     by_fold = defaultdict(list)
     for c in cases:
         by_fold[fold_of[c]].append(c)
-    lines = [f"# PatchCore ({args.backbone}, input {args.size}, coreset {args.coreset}) — folds {folds}", ""]
+    setting = (f"position-aware, window +-{args.pos_radius:g} px" if args.mode == "local" else f"coreset {args.coreset}")
+    lines = [f"# PatchCore ({args.backbone}, input {args.size}, {setting}) — folds {folds}", ""]
 
     # threshold-free
     lesion_cases = [c for c in cases if data[c]["gt"].any()]
@@ -396,8 +438,10 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
 
     if wandb_mod:
         run = wandb_mod.init(project=args.project, entity=args.entity or None, group="patchcore",
-                             name=f"patchcore-{args.backbone}-{args.size}-cv-folds{''.join(map(str, folds))}",
-                             job_type="eval", config=dict(method="PatchCore", backbone=args.backbone, size=args.size,
+                             name=f"patchcore-{'local' + format(args.pos_radius, 'g') + 'px-' if args.mode == 'local' else ''}"
+                                  f"{args.backbone}-{args.size}-cv-folds{''.join(map(str, folds))}",
+                             job_type="eval", config=dict(method="PatchCore", mode=args.mode, pos_radius=args.pos_radius,
+                                                          backbone=args.backbone, size=args.size,
                                                           dim=args.dim, coreset=args.coreset, roi_scale=args.roi_scale,
                                                           folds=folds, chosen_percentile=chosen))
         log = {"cv/pixel_auroc": pix_auc, "cv/image_auroc": img_auc}
@@ -517,7 +561,12 @@ def main():
     ap.add_argument("--backbone", default="wide_resnet50_2", choices=list(BACKBONES))
     ap.add_argument("--size", type=int, default=448, help="input size the 320x320 iris crop is resized to")
     ap.add_argument("--dim", type=int, default=1024, help="feature channels after reduction")
-    ap.add_argument("--coreset", type=float, default=0.1, help="share of the memory bank kept")
+    ap.add_argument("--coreset", type=float, default=0.1, help="share of the memory bank kept (global mode)")
+    ap.add_argument("--mode", choices=["global", "local"], default="global",
+                    help="global = original PatchCore; local = compare each patch only with normal patches "
+                         "at nearby positions (no coreset)")
+    ap.add_argument("--pos-radius", type=float, default=32.0,
+                    help="local mode: half-width of the position window in px of the 320x320 iris crop")
     ap.add_argument("--roi-scale", type=float, default=1.1, help="iris circle radius / limbus radius")
     ap.add_argument("--limbus-r", type=float, default=130.0, help="limbus radius (px) without --crop-params")
     ap.add_argument("--crop-params", nargs="*", default=[], help="crop_params.csv of crop_iris.py")
@@ -535,7 +584,7 @@ def main():
     cfg_p = out / "config.json"
     if args.eval_only and cfg_p.exists():  # keep the settings the maps were made with
         for k, v in json.load(open(cfg_p)).items():
-            if k in ("backbone", "size", "dim", "coreset", "roi_scale", "limbus_r", "crop_params"):
+            if k in ("backbone", "size", "dim", "coreset", "roi_scale", "limbus_r", "crop_params", "mode", "pos_radius"):
                 setattr(args, k, v)
     print(f"loading dataset {args.raw}", flush=True)
     data, splits, fold_of, lesion_subjects = load_dataset(Path(args.raw), args.crop_params, args.limbus_r, args.roi_scale)
