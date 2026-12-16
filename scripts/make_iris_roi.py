@@ -49,12 +49,13 @@ def main() -> None:
 
     params = RoiParams(remove_eyelid=args.remove_eyelid)
     pred, out = Path(args.pred), Path(args.out)
-    for sub in ("roi", "annulus", "visible", "overlay", "overlay_visible"):
+    for sub in ("roi", "annulus", "visible", "visible_fit", "open", "open_fit", "overlay", "overlay_visible", "overlay_fit"):
         (out / sub).mkdir(parents=True, exist_ok=True)
 
     rows = []
     methods: dict = {}
     limbus_rows = []
+    lid_n = {"upper": 0, "lower": 0}
     for mp in sorted((pred / "mask").glob("*.png")):
         stem = mp.stem
         mask = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE).astype(np.float32)
@@ -70,6 +71,10 @@ def main() -> None:
         cv2.imwrite(str(out / "roi" / f"{stem}.png"), r["roi"].astype(np.uint8) * 255)
         cv2.imwrite(str(out / "annulus" / f"{stem}.png"), r["annulus"].astype(np.uint8) * 255)
         cv2.imwrite(str(out / "visible" / f"{stem}.png"), r["visible"].astype(np.uint8) * 255)
+        for k in ("visible_fit", "open", "open_fit"):
+            cv2.imwrite(str(out / k / f"{stem}.png"), r[k].astype(np.uint8) * 255)
+        lid_n["upper"] += r["lids"].get("upper") is not None
+        lid_n["lower"] += r["lids"].get("lower") is not None
         gt = None
         if args.gt:
             g = cv2.imread(str(Path(args.gt) / f"{stem}.png"), cv2.IMREAD_UNCHANGED)
@@ -77,11 +82,16 @@ def main() -> None:
             n = max(gt.sum(), 1)
             rows.append((stem, (gt & r["annulus"]).sum() / n, (gt & r["roi"]).sum() / n,
                          (gt & r["pupil"]).sum() / n, r["roi"].sum(),
-                         (gt & r["visible"]).sum() / n, r["visible"].sum()))
+                         (gt & r["visible"]).sum() / n, r["visible"].sum(),
+                         (gt & r["visible_fit"]).sum() / n, r["visible_fit"].sum(),
+                         (gt & r["open"]).sum() / n, r["open"].sum(),
+                         (gt & r["open_fit"]).sum() / n, r["open_fit"].sum()))
         cv2.imwrite(str(out / "overlay" / f"{stem}.png"), visualize(img, r, gt))
         cv2.imwrite(str(out / "overlay_visible" / f"{stem}.png"), visualize(img, {**r, "roi": r["visible"]}, gt))
+        cv2.imwrite(str(out / "overlay_fit" / f"{stem}.png"),
+                    visualize(img, {**r, "roi": r["visible_fit"], "pupil": r["pupil_fit"]}, gt))
 
-    print("limbus fit:", methods)
+    print("limbus fit:", methods, "| eyelid parabola found:", lid_n, "of", sum(methods.values()))
     with open(out / "limbus.csv", "w") as f:  # used by crop_iris.py
         f.write("stem,cx,cy,rx,ry,angle,method\n" + "\n".join(limbus_rows) + "\n")
     if rows:
@@ -95,8 +105,11 @@ def main() -> None:
         print("lowest ROI coverage:", ", ".join(f"{x[0]} {x[2]:.2f}" for x in worst))
         worst = sorted(rows, key=lambda x: x[5])[:5]
         print("lowest visible coverage:", ", ".join(f"{x[0]} {x[5]:.2f}" for x in worst))
+        print(f"visible_fit ROI: lesion px inside mean {a[:, 6].mean():.3f} min {a[:, 6].min():.3f}"
+              f" | area median {int(np.median(a[:, 7]))} px ({np.median(a[:, 7] / a[:, 3]):.0%} of ROI)")
         with open(out / "coverage.csv", "w") as f:
-            f.write("stem,annulus_cov,roi_cov,pupil_loss,roi_area,visible_cov,visible_area\n")
+            f.write("stem,annulus_cov,roi_cov,pupil_loss,roi_area,visible_cov,visible_area,visible_fit_cov,"
+                    "visible_fit_area,open_cov,open_area,open_fit_cov,open_fit_area\n")
             for s, *v in rows:
                 f.write(s + "," + ",".join(f"{x:.4f}" for x in v) + "\n")
 

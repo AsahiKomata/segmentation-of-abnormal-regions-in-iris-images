@@ -18,6 +18,15 @@ them to find the *geometry* and then rebuild the region with morphology:
 
 ROI     = annulus [- eyelid]       (full limbus circle, extends under the lids)
 visible = annulus & convex hull of the visible iris region (eyelid-covered part removed)
+open    = limbus minus the hull eyelid caps (pupil kept: everything inside the iris boundary
+          that the eyelids do not cover)
+open_fit = limbus minus the parabola eyelid caps (pupil kept)
+visible_fit = limbus - fitted pupil ellipse - areas beyond fitted eyelid parabolas:
+            * pupil: RANSAC circle on the pupil contour, then an ellipse on its inliers, so dark
+              lesions or reflections attached to the pupil (bulges) stay in the iris
+            * eyelids: per column, the top (bottom) of the visible iris region when it lies
+              clearly inside the limbus circle is an eyelid point; RANSAC parabola through them,
+              so lesion notches at the lid are outliers and the curved lid replaces the hull chord
 """
 
 from __future__ import annotations
@@ -47,6 +56,18 @@ class RoiParams:
     eyelid_brighter: float = 10    # mean intensity must exceed the iris median by this
     visible_sector_deg: float = 60 # parts of the limbus missing from the visible hull count as
                                    # eyelid only if their centroid is within this angle of vertical
+    lid_inside_px: float = 4       # a column's region edge this far inside the limbus = eyelid point
+    lid_span: float = 0.9          # use columns within this fraction of the limbus radius
+    lid_min_frac: float = 0.25     # need eyelid points in this fraction of the columns
+    lid_tol_px: float = 3.0        # RANSAC inlier distance for the eyelid parabola
+    pupil_tol_px: float = 2.0      # RANSAC inlier distance for the pupil circle
+    pupil_min_inliers: float = 0.3 # share of the pupil contour that must lie on the circle
+    lid_brighter: float = 5        # eyelid point only if the strip between it and the limbus is
+                                   # brighter than the iris median by this (skin); lesions are darker
+    lid_max_slope: float = 0.35    # |dy/dx| of the parabola at the limbus centre
+    lid_min_xspan: float = 0.8     # inliers must span this many limbus radii horizontally
+    lid_max_extra: float = 0.03    # reject a parabola that removes more than this share of the
+                                   # limbus from the hull-visible region (then the hull chord is used)
 
 
 def _disk(r: int) -> np.ndarray:
@@ -139,7 +160,7 @@ def _limbus(m: np.ndarray, pu: np.ndarray, p: RoiParams, edge: np.ndarray | None
     cv2.ellipse(limbus, ellipse, 1, -1)
     if p.limbus_dilate_px:
         limbus = cv2.dilate(limbus, _disk(p.limbus_dilate_px))
-    return limbus > 0, (ellipse, method, visible > 0)
+    return limbus > 0, (ellipse, method, visible > 0, region)
 
 
 def _pupil(img: np.ndarray | None, pu: np.ndarray, limbus: np.ndarray, ellipse, p: RoiParams) -> np.ndarray:
@@ -227,6 +248,116 @@ def _visible(limbus: np.ndarray, hull_mask: np.ndarray, ellipse, p: RoiParams) -
     return limbus & ~lid
 
 
+def _fit_pupil(pupil_m: np.ndarray, p: RoiParams, seed: int = 0):
+    """Ellipse through the pupil contour, ignoring bulges (lesions / reflections attached to the
+    pupil): RANSAC circle on the contour, then cv2.fitEllipse on its inliers. Returns
+    (mask, ellipse) or (pupil_m, None) when the contour is not mostly round."""
+    cnts, _ = cv2.findContours(pupil_m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        return pupil_m, None
+    pts = max(cnts, key=cv2.contourArea)[:, 0, :]
+    if len(pts) < 20:
+        return pupil_m, None
+    r_eq = np.sqrt(pupil_m.sum() / np.pi)
+    q = RoiParams(**{**p.__dict__, "ransac_tol_px": p.pupil_tol_px})
+    circ, inl = _ransac_circle(pts, q, 0.6 * r_eq, 1.5 * r_eq, seed)
+    if inl is None or inl.mean() < p.pupil_min_inliers:
+        return pupil_m, None
+    cx, cy, r = circ
+    ell = ((float(cx), float(cy)), (2 * r, 2 * r), 0.0)
+    if inl.sum() >= 20:
+        e = cv2.fitEllipse(pts[inl].astype(np.float32))
+        (ex, ey), (ew, eh), _ = e
+        if 0.8 <= ew / max(eh, 1e-6) <= 1.25 and np.hypot(ex - cx, ey - cy) < 0.2 * r \
+                and 0.85 * r <= (ew + eh) / 4 <= 1.15 * r:
+            ell = e
+    out = np.zeros(pupil_m.shape, np.uint8)
+    cv2.ellipse(out, ell, 1, -1)
+    if p.pupil_dilate_px:
+        out = cv2.dilate(out, _disk(p.pupil_dilate_px))
+    return out > 0, ell
+
+
+def _ransac_parabola(x: np.ndarray, y: np.ndarray, tol: float, upper: bool, iters: int = 500, seed: int = 0):
+    rng = np.random.default_rng(seed)
+    best, best_n = None, 0
+    for _ in range(iters):
+        i = rng.choice(len(x), 3, replace=False)
+        if len(np.unique(x[i])) < 3:
+            continue
+        c = np.polyfit(x[i], y[i], 2)
+        if (upper and c[0] < -1e-3) or (not upper and c[0] > 1e-3):
+            continue  # upper lid opens downward in image coordinates (centre highest), lower lid upward
+        n = int((np.abs(np.polyval(c, x) - y) < tol).sum())
+        if n > best_n:
+            best, best_n = c, n
+    if best is None:
+        return None
+    inl = np.abs(np.polyval(best, x) - y) < tol
+    return np.polyfit(x[inl], y[inl], 2) if inl.sum() >= 3 else best
+
+
+def _fit_lids(region: np.ndarray, ellipse, p: RoiParams, img: np.ndarray | None = None):
+    """Eyelid parabolas from the visible iris region (see module docstring).
+    Returns {"upper": coeffs or None, "lower": coeffs or None}."""
+    iris_med = float(np.median(img[region])) if img is not None and region.any() else None
+    (cx, cy), (ew, eh), _ = ellipse
+    r = (ew + eh) / 4
+    h, w = region.shape
+    xs = np.arange(max(int(cx - p.lid_span * r), 0), min(int(cx + p.lid_span * r) + 1, w))
+    out = {}
+    for side in ("upper", "lower"):
+        px, py = [], []
+        for x in xs:
+            col = np.flatnonzero(region[:, x])
+            if not col.size:
+                continue
+            dy = np.sqrt(max(r * r - (x - cx) ** 2, 0))
+            if side == "upper" and col[0] > cy - dy + p.lid_inside_px:
+                y, strip = col[0], slice(max(int(cy - dy), 0), col[0])
+            elif side == "lower" and col[-1] < cy + dy - p.lid_inside_px:
+                y, strip = col[-1], slice(col[-1] + 1, min(int(cy + dy) + 1, h))
+            else:
+                continue
+            if iris_med is not None and np.median(img[strip, x]) < iris_med + p.lid_brighter:
+                continue  # darker than the iris above/below the edge: lesion or missed iris, not skin
+            px.append(x); py.append(y)
+        out[side] = None
+        if len(px) >= max(p.lid_min_frac * len(xs), 10):
+            c = _ransac_parabola(np.array(px, float), np.array(py, float), p.lid_tol_px, side == "upper")
+            if c is None:
+                continue
+            inl = np.abs(np.polyval(c, np.array(px, float)) - np.array(py)) < p.lid_tol_px
+            span = (np.max(np.array(px)[inl]) - np.min(np.array(px)[inl])) / r if inl.any() else 0
+            slope = abs(2 * c[0] * cx + c[1])
+            if span >= p.lid_min_xspan and slope <= p.lid_max_slope:
+                out[side] = c
+    return out
+
+
+def _lid_mask(limbus, hull_lid, ellipse, lids, p: RoiParams) -> np.ndarray:
+    """Eyelid cut per side: the parabola if it was found and does not remove much more than the
+    hull chord does (guard against a wrong fit), else the hull chord of that side."""
+    h, w = limbus.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    (cx, cy), _, _ = ellipse
+    cut = np.zeros(limbus.shape, bool)
+    area = max(limbus.sum(), 1)
+    for side in ("upper", "lower"):
+        half = yy < cy if side == "upper" else yy >= cy
+        hull_side = hull_lid & half
+        c = lids.get(side)
+        if c is not None:
+            par = (yy < np.polyval(c, xx)) if side == "upper" else (yy > np.polyval(c, xx))
+            par &= limbus
+            if (par & ~hull_side).sum() <= p.lid_max_extra * area:
+                cut |= par
+                continue
+            lids[side] = None  # rejected
+        cut |= hull_side
+    return cut
+
+
 def build_iris_roi(mask: np.ndarray, pupil: np.ndarray, image: np.ndarray | None = None,
                    params: RoiParams | None = None, edge: np.ndarray | None = None) -> dict:
     """``mask`` / ``pupil``: IrisParseNet maps in [0, 1] (or 0-255); ``image``: grayscale input
@@ -244,12 +375,21 @@ def build_iris_roi(mask: np.ndarray, pupil: np.ndarray, image: np.ndarray | None
     ed = None if edge is None else edge / (255.0 if float(edge.max()) > 1.0 else 1.0)
     limbus, fit = _limbus(m, pu, p, ed)
     if limbus is None:
-        return {"roi": empty, "annulus": empty, "visible": empty, "limbus": empty, "pupil": empty,
-                "eyelid": empty, "ellipse": None, "method": None}
-    ellipse, method, hull_mask = fit
+        return {"roi": empty, "annulus": empty, "visible": empty, "visible_fit": empty, "open": empty,
+                "open_fit": empty, "limbus": empty,
+                "pupil": empty, "pupil_fit": empty, "eyelid": empty, "ellipse": None, "method": None,
+                "lids": {}}
+    ellipse, method, hull_mask, region = fit
     visible = _visible(limbus, hull_mask, ellipse, p)
     pupil_m = _pupil(img, pu, limbus, ellipse, p)
     annulus = limbus & ~pupil_m
     eyelid = _eyelid(img, m, annulus, limbus, ellipse, p) if p.remove_eyelid else empty
+    pupil_fit, _ = _fit_pupil(pupil_m, p)
+    lids = _fit_lids(region > 0, ellipse, p, img)
+    hull_lid = limbus & ~visible  # eyelid caps removed by the hull method
+    lid_fit = _lid_mask(limbus, hull_lid, ellipse, lids, p)
+    visible_fit = limbus & ~pupil_fit & ~lid_fit
     return {"roi": annulus & ~eyelid, "annulus": annulus, "visible": annulus & visible,
-            "limbus": limbus, "pupil": pupil_m, "eyelid": eyelid, "ellipse": ellipse, "method": method}
+            "visible_fit": visible_fit, "open": limbus & ~hull_lid, "open_fit": limbus & ~lid_fit,
+            "limbus": limbus, "pupil": pupil_m, "pupil_fit": pupil_fit,
+            "eyelid": eyelid, "ellipse": ellipse, "method": method, "lids": lids}
