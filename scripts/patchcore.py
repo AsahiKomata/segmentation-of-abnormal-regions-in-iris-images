@@ -274,6 +274,8 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
         folds.append(k)
     if not folds:
         raise SystemExit(f"no maps in {out}/fold_*/")
+    log = lambda m: print(f"[eval {time.strftime('%H:%M:%S')}] {m}", flush=True)
+    log(f"loaded {len(maps)} maps of folds {folds}")
     cases = [c for c in maps if c in data]
     by_fold = defaultdict(list)
     for c in cases:
@@ -288,6 +290,7 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
     pix_auc = auroc(pos, neg)
     img_auc = auroc([maps[c][data[c]["roi"]].max() for c in lesion_cases],
                     [maps[c][data[c]["roi"]].max() for c in healthy_cases])
+    log(f"AUROC done (pixel {pix_auc:.3f}, image {img_auc:.3f})")
     lines += ["## Threshold-free", "",
               f"- pixel AUROC on lesion images (lesion pixels vs non-lesion pixels inside the iris): **{pix_auc:.3f}**",
               f"- image AUROC (max score, lesion vs healthy images): **{img_auc:.3f}**",
@@ -307,6 +310,7 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
         thr_of = {c: thr_from([j for j in folds if j != fold_of[c]] or folds, p) for c in cases}
         res, _ = metrics(cases, data, maps, thr_of)
         sweep.append((p, res))
+        log(f"sweep p={p}: Dice {res['lesion_dice_pooled']:.3f}")
     chosen, thr_of = {}, {}
     for k in folds:
         ref = [j for j in folds if j != k]
@@ -321,6 +325,7 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
             if best is None or (np.isfinite(d) and d > best[1]):
                 best = (p, d)
         chosen[k] = best[0]
+        log(f"fold {k}: percentile chosen on the other folds = {best[0]}")
         for c in by_fold[k]:
             thr_of[c] = thr_from(ref, best[0])
     lines += ["## Threshold sweep (threshold = percentile p of healthy-eye pixel scores of the other folds)", "",
@@ -378,6 +383,7 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
     print(text)
 
     if args.sheets:
+        log("writing sheets")
         write_sheets(out, data, maps, lesion_cases, thr_of if rows else None)
 
     if wandb_mod:
@@ -460,6 +466,7 @@ def main():
         for k, v in json.load(open(cfg_p)).items():
             if k in ("backbone", "size", "dim", "coreset", "roi_scale", "limbus_r", "crop_params"):
                 setattr(args, k, v)
+    print(f"loading dataset {args.raw}", flush=True)
     data, splits, fold_of, lesion_subjects = load_dataset(Path(args.raw), args.crop_params, args.limbus_r, args.roi_scale)
 
     if not args.eval_only:
