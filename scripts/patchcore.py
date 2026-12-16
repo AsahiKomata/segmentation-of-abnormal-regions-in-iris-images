@@ -15,6 +15,10 @@ Here, per fold of the nnU-Net subject-wise split (splits_final.json):
   * test: every image of the validation fold; predictions are kept inside the iris
     (circle of --roi-scale x limbus radius around the crop centre). Ground truth is not cut:
     lesion parts outside the circle count as missed, as in scripts/nnunet_eval.py;
+    with --roi-mask NAME the region is further cut to <raw>/NAME/<case>.png (scripts/add_iris_mask.py:
+    limbus minus eyelid caps minus fitted pupil). It only changes the evaluation (thresholds and
+    predictions are taken inside it), so existing maps can be re-evaluated with --eval-only; the
+    results then go to <out>/eval_<NAME>/;
   * maps are saved, so folds can run separately (e.g. on two GPUs) and be evaluated together.
 
 --mode local (position-aware variant, not in the paper): the crops are centred on the limbus, so a
@@ -75,7 +79,7 @@ def centre(a):
     return a[y0:y0 + VIEW, x0:x0 + VIEW]
 
 
-def load_dataset(raw: Path, crop_params, limbus_r, roi_scale):
+def load_dataset(raw: Path, crop_params, limbus_r, roi_scale, roi_mask=None):
     subjects = json.load(open(raw / "case_subjects.json"))
     splits = None
     for p in [raw / "splits_final.json",
@@ -98,6 +102,11 @@ def load_dataset(raw: Path, crop_params, limbus_r, roi_scale):
         img = centre(cv2.imread(str(raw / "imagesTr" / f"{case}_0000.png"), cv2.IMREAD_GRAYSCALE))
         gt = centre(cv2.imread(lp, cv2.IMREAD_GRAYSCALE)) > 0
         roi = dist <= roi_scale * radius.get(case, limbus_r)  # predictions are kept inside it only
+        if roi_mask:
+            m = cv2.imread(str(raw / roi_mask / f"{case}.png"), cv2.IMREAD_GRAYSCALE)
+            if m is None:
+                raise SystemExit(f"no mask {raw / roi_mask / case}.png (scripts/add_iris_mask.py)")
+            roi &= centre(m) > 0
         data[case] = dict(img=img, gt=gt, gt_outside=int((gt & ~roi).sum()), roi=roi,
                           radius=radius.get(case, limbus_r), subject=subjects.get(case, case[:4]))
     fold_of = {c: k for k, f in enumerate(splits) for c in f["val"]}
@@ -316,6 +325,9 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
         folds.append(k)
     if not folds:
         raise SystemExit(f"no maps in {out}/fold_*/")
+    if getattr(args, "roi_mask", None):  # same maps, other evaluation region: keep results apart
+        out = out / f"eval_{args.roi_mask}"
+        out.mkdir(exist_ok=True)
     log = lambda m: print(f"[eval {time.strftime('%H:%M:%S')}] {m}", flush=True)
     log(f"loaded {len(maps)} maps of folds {folds}")
     cases = [c for c in maps if c in data]
@@ -323,6 +335,8 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
     for c in cases:
         by_fold[fold_of[c]].append(c)
     setting = (f"position-aware, window +-{args.pos_radius:g} px" if args.mode == "local" else f"coreset {args.coreset}")
+    if getattr(args, "roi_mask", None):
+        setting += f", region = iris circle & {args.roi_mask}"
     lines = [f"# PatchCore ({args.backbone}, input {args.size}, {setting}) — folds {folds}", ""]
 
     # threshold-free
@@ -419,7 +433,7 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
                      f"{row.get('recall', float('nan')):.3f} | {row.get('dice', float('nan')):.3f} |")
     gt_out = sum(data[c]["gt_outside"] for c in lesion_cases)
     n_gt = sum(int(data[c]["gt"].sum()) for c in lesion_cases)
-    lines += ["", f"Lesion pixels outside the iris circle (predictions are cut there, so they count as missed): "
+    lines += ["", f"Lesion pixels outside the evaluation region (predictions are cut there, so they count as missed): "
                   f"{gt_out} of {n_gt} ({100 * ratio(gt_out, n_gt):.1f} %)"]
     text = "\n".join(lines) + "\n"
     (out / "summary.md").write_text(text)
@@ -439,10 +453,12 @@ def evaluate(args, data, splits, fold_of, wandb_mod):
     if wandb_mod:
         run = wandb_mod.init(project=args.project, entity=args.entity or None, group="patchcore",
                              name=f"patchcore-{'local' + format(args.pos_radius, 'g') + 'px-' if args.mode == 'local' else ''}"
-                                  f"{args.backbone}-{args.size}-cv-folds{''.join(map(str, folds))}",
+                                  f"{args.backbone}-{args.size}-cv-folds{''.join(map(str, folds))}"
+                                  f"{'-' + args.roi_mask if getattr(args, 'roi_mask', None) else ''}",
                              job_type="eval", config=dict(method="PatchCore", mode=args.mode, pos_radius=args.pos_radius,
                                                           backbone=args.backbone, size=args.size,
                                                           dim=args.dim, coreset=args.coreset, roi_scale=args.roi_scale,
+                                                          roi_mask=getattr(args, "roi_mask", None),
                                                           folds=folds, chosen_percentile=chosen))
         log = {"cv/pixel_auroc": pix_auc, "cv/image_auroc": img_auc}
         if res:
@@ -568,6 +584,8 @@ def main():
     ap.add_argument("--pos-radius", type=float, default=32.0,
                     help="local mode: half-width of the position window in px of the 320x320 iris crop")
     ap.add_argument("--roi-scale", type=float, default=1.1, help="iris circle radius / limbus radius")
+    ap.add_argument("--roi-mask", default=None,
+                    help="also cut the region to <raw>/NAME/<case>.png, e.g. iris_mask (scripts/add_iris_mask.py)")
     ap.add_argument("--limbus-r", type=float, default=130.0, help="limbus radius (px) without --crop-params")
     ap.add_argument("--crop-params", nargs="*", default=[], help="crop_params.csv of crop_iris.py")
     ap.add_argument("--eval-only", action="store_true")
@@ -587,7 +605,8 @@ def main():
             if k in ("backbone", "size", "dim", "coreset", "roi_scale", "limbus_r", "crop_params", "mode", "pos_radius"):
                 setattr(args, k, v)
     print(f"loading dataset {args.raw}", flush=True)
-    data, splits, fold_of, lesion_subjects = load_dataset(Path(args.raw), args.crop_params, args.limbus_r, args.roi_scale)
+    data, splits, fold_of, lesion_subjects = load_dataset(Path(args.raw), args.crop_params, args.limbus_r,
+                                                          args.roi_scale, args.roi_mask)
 
     if not args.eval_only:
         device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else

@@ -49,7 +49,7 @@ def main() -> None:
 
     params = RoiParams(remove_eyelid=args.remove_eyelid)
     pred, out = Path(args.pred), Path(args.out)
-    for sub in ("roi", "annulus", "visible", "visible_fit", "open", "open_fit", "overlay", "overlay_visible", "overlay_fit"):
+    for sub in ("roi", "annulus", "visible", "visible_fit", "open", "open_fit", "iris_open", "overlay", "overlay_visible", "overlay_fit"):
         (out / sub).mkdir(parents=True, exist_ok=True)
 
     rows = []
@@ -71,7 +71,7 @@ def main() -> None:
         cv2.imwrite(str(out / "roi" / f"{stem}.png"), r["roi"].astype(np.uint8) * 255)
         cv2.imwrite(str(out / "annulus" / f"{stem}.png"), r["annulus"].astype(np.uint8) * 255)
         cv2.imwrite(str(out / "visible" / f"{stem}.png"), r["visible"].astype(np.uint8) * 255)
-        for k in ("visible_fit", "open", "open_fit"):
+        for k in ("visible_fit", "open", "open_fit", "iris_open"):
             cv2.imwrite(str(out / k / f"{stem}.png"), r[k].astype(np.uint8) * 255)
         lid_n["upper"] += r["lids"].get("upper") is not None
         lid_n["lower"] += r["lids"].get("lower") is not None

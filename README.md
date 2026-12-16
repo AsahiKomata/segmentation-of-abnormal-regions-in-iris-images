@@ -144,6 +144,27 @@ for k in 0 1 2 3 4; do CUDA_VISIBLE_DEVICES=1 nnUNetv2_train 01$k 2d $k -tr nnUN
 python scripts/nnunet_eval.py --dataset 'Dataset01{fold}_IrisAnomalyFold{fold}'
 ```
 
+### Analysis region: iris without eyelids, pupil removed as a fitted ellipse
+
+`make_iris_roi.py` also writes `iris_open/`: the limbus circle minus the eyelid caps (convex-hull
+chord of the visible iris) minus a RANSAC-fitted pupil ellipse, so lesions attached to the pupil stay
+in. It keeps 98.3 % of the lesion pixels (the rest: lesions on the eyelid margin of 0059 / 0069 and
+lesion tips at the pupil border). On the saved global PatchCore maps it gives Dice 0.435 (vs 0.380),
+70/133 regions and a healthy false-positive rate of 62.7 % (vs 89.8 %); this region was chosen
+after comparing six variants on the same data (exploratory).
+
+```bash
+# masks in the 512 crop space -> <raw>/iris_mask/ (copy that folder to the server's raw dataset)
+python scripts/add_iris_mask.py --raw nnunet/raw/Dataset002_IrisTissueHealthy \
+  --set outputs/iris_roi_tissue_v4/iris_open outputs/crop512_tissue/crop_params.csv \
+  --set outputs/iris_roi_healthy_v4/iris_open outputs/crop512_healthy/crop_params.csv
+# PatchCore evaluated inside it (existing maps; results in <out>/eval_iris_mask/)
+python scripts/patchcore.py --out ~/iris_abnseg/patchcore --eval-only --roi-mask iris_mask
+# anomaly-map channel zeroed outside it: separate datasets 020-024
+python scripts/patchcore_channel.py --roi-mask iris_mask --first-id 20 --name IrisAnomalyMaskFold \
+  --work ~/iris_abnseg/patchcore_nested_mask
+```
+
 ## Setup
 
 Use a native arm64 Python on Apple Silicon (an x86 Python under Rosetta gets an old

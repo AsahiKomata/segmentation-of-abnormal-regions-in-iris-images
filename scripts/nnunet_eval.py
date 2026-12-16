@@ -39,7 +39,7 @@ def setting_label(trainer_name, dataset_name=""):
     """same as in nnUNetTrainerWandbImages.py: baseline-100ep, tversky-100ep, tversky-fg66-1000ep, ...;
     ``anom-`` in front for the datasets with the PatchCore anomaly-map channel"""
     prefix = "nnUNetTrainerWandbImages"
-    tag = "anom-" if "Anomaly" in dataset_name else ""
+    tag = "anommask-" if "AnomalyMask" in dataset_name else "anom-" if "Anomaly" in dataset_name else ""
     if not trainer_name.startswith(prefix):
         return tag + trainer_name
     rest, epochs = trainer_name[len(prefix):], "1000"
@@ -359,7 +359,7 @@ def main():
     results = []
     for t in trainers:
         args.trainer, args.label = t, setting_label(t, args.dataset)
-        args.group = group or f"nnunet-{args.configuration}-{'anom-' if 'Anomaly' in args.dataset else ''}{t}"
+        args.group = group or f"nnunet-{args.configuration}-{'anommask-' if 'AnomalyMask' in args.dataset else 'anom-' if 'Anomaly' in args.dataset else ''}{t}"
         r = run_eval(args, make_paths(t), wandb)
         if r:
             results.append(r)

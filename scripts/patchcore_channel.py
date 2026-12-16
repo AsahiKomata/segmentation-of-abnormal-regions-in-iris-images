@@ -24,6 +24,10 @@ S_k = the --scale-pct (99.9) percentile of the map values of the *training* heal
 outer fold k; value -> round(255 * min(map / S_k, 1)). The channel is named "rgb_to_0_1", so nnU-Net
 only divides by 255 (its default z-score works per image and would stretch a calm healthy map).
 
+--roi-mask NAME (e.g. iris_mask from scripts/add_iris_mask.py): the map is set to 0 outside the
+analysis region (limbus minus eyelid caps minus fitted pupil) and S_k is taken inside it; use another
+--first-id / --name for these datasets (existing datasets are not overwritten without --overwrite).
+
 Example (server):
   python scripts/patchcore_channel.py --work ~/iris_abnseg/patchcore_nested
   for k in 0 1 2 3 4; do nnUNetv2_plan_and_preprocess -d $((10+k)) -c 2d --verify_dataset_integrity; done
@@ -67,16 +71,23 @@ def main():
     ap.add_argument("--dim", type=int, default=1024)
     ap.add_argument("--coreset", type=float, default=0.1)
     ap.add_argument("--scale-pct", type=float, default=99.9)
+    ap.add_argument("--roi-mask", default=None, help="zero the map outside <raw>/NAME/<case>.png (and the "
+                                                    "1.1 x limbus circle); e.g. iris_mask")
+    ap.add_argument("--overwrite", action="store_true", help="replace existing output datasets")
     ap.add_argument("--device", default="")
     args = ap.parse_args()
 
     raw = Path(args.raw)
-    data, splits, fold_of, lesion_subjects = pc.load_dataset(raw, [], 130.0, 1.1)
+    data, splits, fold_of, lesion_subjects = pc.load_dataset(raw, [], 130.0, 1.1, args.roi_mask)
     n = len(splits)
     outer = args.folds if args.folds is not None else list(range(n))
     normal_in = {j: [c for c in splits[j]["val"] if c in data and not data[c]["gt"].any()
                      and data[c]["subject"] not in lesion_subjects] for j in range(n)}
     v = {k: (k + 1) % n for k in range(n)}
+    names = {k: f"Dataset{args.first_id + k:03d}_{args.name}{k}" for k in outer}
+    exist = [nm for nm in names.values() if (Path(args.out_raw) / nm).exists()]
+    if exist and not args.overwrite:
+        raise SystemExit(f"already there (pass --overwrite, or another --first-id / --name): {', '.join(exist)}")
 
     # which images each fold-pair bank has to score, per outer fold
     tasks = defaultdict(list)  # frozenset({a, b}) -> [(k, case)]
@@ -111,7 +122,8 @@ def main():
         full = len(bank)
         bank = pc.coreset(bank, args.coreset, device).float().to(device)
         for k, c in tasks[pair]:
-            maps[k][c] = pc.score_map(feats[c], bank, device).astype(np.float32)
+            mp = pc.score_map(feats[c], bank, device).astype(np.float32)
+            maps[k][c] = np.where(data[c]["roi"], mp, 0.0) if args.roi_mask else mp
         key = "-".join(map(str, sorted(pair)))
         info["banks"][key] = dict(healthy_images=len(cs), patches=full, kept=len(bank), scored=len(tasks[pair]))
         print(f"bank folds without {sorted(pair)}: {len(cs)} healthy images, {full} -> {len(bank)} patches, "
@@ -124,9 +136,10 @@ def main():
     info["datasets"] = {}
     for k in outer:
         train = [c for c in maps[k] if fold_of[c] != k]
-        healthy_px = np.concatenate([maps[k][c].ravel() for c in train if not data[c]["gt"].any()])
+        healthy_px = np.concatenate([(maps[k][c][data[c]["roi"]] if args.roi_mask else maps[k][c].ravel())
+                                     for c in train if not data[c]["gt"].any()])
         s_k = float(np.percentile(healthy_px, args.scale_pct))
-        name = f"Dataset{args.first_id + k:03d}_{args.name}{k}"
+        name = names[k]
         dst = Path(args.out_raw) / name
         if dst.exists():
             shutil.rmtree(dst)
@@ -143,7 +156,7 @@ def main():
         dj = dict(src_json)
         dj.update(channel_names={"0": "NIR", "1": "rgb_to_0_1"}, name=f"{args.name}{k}", numTraining=len(maps[k]),
                   description=f"NIR iris crop + PatchCore anomaly map (nested, leak-free for outer fold {k}); "
-                              f"train fold {k} only")
+                              f"train fold {k} only" + (f"; map zeroed outside {args.roi_mask}" if args.roi_mask else ""))
         json.dump(dj, open(dst / "dataset.json", "w"), indent=2)
         for f in ("case_subjects.json", "splits_final.json"):
             shutil.copy(raw / f, dst / f)
