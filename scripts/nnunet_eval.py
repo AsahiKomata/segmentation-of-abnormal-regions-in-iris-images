@@ -46,7 +46,7 @@ def setting_label(trainer_name, dataset_name=""):
     if rest.endswith("epochs") and "_" in rest:
         rest, ep = rest.rsplit("_", 1)
         epochs = ep[:-len("epochs")]
-    parts = [p for p in ("Tversky", "FG66") if p in rest]
+    parts = [p for p in ("Tversky", "FG66", "CC") if p in rest]
     return tag + "-".join([p.lower() for p in parts] or ["baseline"]) + f"-{epochs}ep"
 
 

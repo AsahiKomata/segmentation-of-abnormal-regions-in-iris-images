@@ -103,6 +103,16 @@ Variants against under-segmentation (values fixed in advance; `_100epochs` or fu
 (`tversky-100ep-fold0-...`). Pass several `--trainer` names to `nnunet_eval.py` to get a comparison
 table (also logged to W&B as `compare-...`).
 
+Against missed small lesions: `nnUNetTrainerWandbImagesTverskyCC_100epochs` (and `...CC_100epochs`
+without Tversky) adds the instance-wise CC-DiceCE term (Bouteille et al. 2025, arXiv 2511.17146)
+1:1 to the loss. Every ground-truth lesion gets its Voronoi region and Dice + CE is averaged per
+lesion, so a missed 100 px lesion costs as much as a missed 3000 px one. Motivation: on
+Dataset002 (Tversky, 100 epochs) lesion regions over 1000 px were found 27/28, 300-1000 px 8/40,
+under 300 px 0/65; within a size band contrast and position made no clear difference, and the
+three subjects with zero recall have no region over 1000 px. Uses OpenCV if installed (about
+40 ms per batch of 12 on the CPU), else scipy (about 120 ms). Run it like the other variants and
+compare with `--trainer nnUNetTrainerWandbImagesTversky_100epochs nnUNetTrainerWandbImagesTverskyCC_100epochs`.
+
 Why some folds fail: `scripts/subject_profile.py` puts each lesion subject next to all the others
 (= the training side of its fold): region size, position, contrast, texture, edge strength, image
 brightness and sharpness, as percentiles, plus found / missed regions per trainer and one contact

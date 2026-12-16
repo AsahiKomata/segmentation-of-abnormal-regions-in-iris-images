@@ -23,6 +23,14 @@ advance rather than tuned on validation:
   index with alpha = 0.3 (false positives) and beta = 0.7 (false negatives), so missed lesion
   pixels cost more than extra ones (alpha = beta = 0.5 is Dice).
 - ``...FG66...``: 66 % of each batch is sampled around a lesion instead of nnU-Net's 33 %.
+- ``...CC...``: adds the instance-wise CC-DiceCE term (Bouteille et al. 2025, arXiv 2511.17146)
+  to the loss, 1:1 with the global term. Each ground-truth lesion (8-connected component) gets its
+  Voronoi region (pixels closer to it than to any other lesion), Dice + CE is computed inside each
+  region, and the regions are averaged, so every lesion weighs the same whatever its size and a
+  missed small lesion costs as much as a missed large one. Images without lesions add nothing to
+  this term (the global term still penalises their false positives). Computed on the
+  full-resolution output only (deep-supervision outputs keep the global term), to keep the
+  per-batch CPU work (connected components + distance transform) small.
 """
 
 from __future__ import annotations
@@ -67,8 +75,88 @@ def setting_label(trainer_name: str, dataset_name: str = "") -> str:
     if rest.endswith("epochs") and "_" in rest:
         rest, ep = rest.rsplit("_", 1)
         epochs = ep[:-len("epochs")]
-    parts = [p for p in ("Tversky", "FG66") if p in rest]
+    parts = [p for p in ("Tversky", "FG66", "CC") if p in rest]
     return tag + "-".join([p.lower() for p in parts] or ["baseline"]) + f"-{epochs}ep"
+
+
+def voronoi_lesion_regions(label: np.ndarray) -> tuple[np.ndarray, int]:
+    """Split the image into one region per lesion: every pixel gets the id (1..n) of the nearest
+    8-connected lesion component (its Voronoi region, approximate L2 distance). Returns (ids, n);
+    ids is all 0 when there is no lesion."""
+    fg = (label > 0).astype(np.uint8)
+    try:
+        import cv2
+    except ImportError:  # nnU-Net does not require OpenCV; scipy is slower but always there
+        cv2 = None
+    if cv2 is None:
+        from scipy import ndimage
+        cc, n = ndimage.label(fg, structure=np.ones((3, 3), int))
+        if n == 0:
+            return np.zeros(label.shape, np.int64), 0
+        idx = ndimage.distance_transform_edt(fg == 0, return_distances=False, return_indices=True)
+        return cc[idx[0], idx[1]].astype(np.int64), n
+    n, cc = cv2.connectedComponents(fg, connectivity=8)
+    n -= 1
+    if n <= 0:
+        return np.zeros(label.shape, np.int64), 0
+    # DIST_LABEL_PIXEL numbers the zero pixels of src (= the lesion pixels) 1, 2, ... in raster
+    # order and labels every pixel with its nearest one; map those numbers to component ids
+    _, nearest = cv2.distanceTransformWithLabels(1 - fg, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    lut = np.concatenate([[0], cc.ravel()[np.flatnonzero(fg.ravel())]]).astype(np.int64)
+    return lut[nearest], n
+
+
+class CCDiceCELoss(nn.Module):
+    """CC-DiceCE (arXiv 2511.17146): mean over lesions of (1 - Dice + CE) inside each lesion's
+    Voronoi region, per image, then averaged over the images that contain a lesion. Takes the raw
+    logits (B, 2, H, W) and the label (B, 1, H, W) of the full-resolution output. Dice without
+    smoothing, as in the paper."""
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        b = logits.shape[0]
+        lab = target.reshape(b, *logits.shape[2:]).detach().to("cpu", torch.uint8).numpy()
+        ids, offset, owner = np.zeros(lab.shape, np.int64), 0, []
+        for i in range(b):
+            r, n = voronoi_lesion_regions(lab[i])
+            if n:
+                ids[i] = np.where(r > 0, r + offset, 0)
+                owner += [i] * n
+                offset += n
+        if offset == 0:
+            return logits.sum() * 0.0  # no lesion in the batch: keep the graph, add nothing
+        dev = logits.device
+        rid = torch.from_numpy(ids).to(dev).reshape(-1)  # 0 = unused (only when an image has no lesion)
+        y = target.reshape(-1).long()
+        logp = torch.log_softmax(logits.float(), 1)
+        p = logp[:, 1].exp().reshape(-1)
+        ce = -logp.permute(0, 2, 3, 1).reshape(-1, logp.shape[1]).gather(1, y[:, None])[:, 0]
+        g = (y == 1).float()
+
+        def per_region(v):
+            return torch.zeros(offset + 1, device=dev).index_add_(0, rid, v)[1:]
+
+        npix, sp, sg, spg = per_region(torch.ones_like(p)), per_region(p), per_region(g), per_region(p * g)
+        dice = 2 * spg / (sp + sg).clamp_min(1e-8)
+        per_lesion = 1 - dice + per_region(ce) / npix.clamp_min(1)
+        owner_t = torch.tensor(owner, device=dev)
+        per_image = torch.zeros(b, device=dev).index_add_(0, owner_t, per_lesion)
+        count = torch.bincount(owner_t, minlength=b).float()
+        has = count > 0
+        return (per_image[has] / count[has]).mean()
+
+
+class WithCCDiceCE(nn.Module):
+    """Global loss (nnU-Net's, possibly with deep supervision) + weight * CC-DiceCE on the
+    full-resolution output."""
+
+    def __init__(self, base: nn.Module, weight: float = 1.0):
+        super().__init__()
+        self.base, self.cc, self.weight = base, CCDiceCELoss(), weight
+
+    def forward(self, output, target):
+        full_out = output[0] if isinstance(output, (list, tuple)) else output
+        full_tgt = target[0] if isinstance(target, (list, tuple)) else target
+        return self.base(output, target) + self.weight * self.cc(full_out, full_tgt)
 
 
 class TverskyLoss(nn.Module):
@@ -122,6 +210,7 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
     save_every_epochs = 10
     tversky_alpha_beta: tuple[float, float] | None = None  # None: nnU-Net's soft Dice
     oversample_fg: float | None = None  # None: nnU-Net's 0.33
+    cc_weight: float = 0.0  # > 0: add weight x CC-DiceCE (instance-wise) to the loss
 
     def __init__(self, plans: dict, configuration: str, fold: int, dataset_json: dict,
                  device: torch.device = torch.device("cuda")):
@@ -186,6 +275,7 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
                            "dataset": self.plans_manager.dataset_name,
                            "loss": "tversky+ce" if self.tversky_alpha_beta else "dice+ce",
                            "tversky_alpha_beta": list(self.tversky_alpha_beta or ()),
+                           "cc_dice_ce_weight": self.cc_weight,
                            "oversample_foreground_percent": self.oversample_foreground_percent},
                           allow_val_change=True)
         info = {"id": run.id, "name": run.name, "project": run.project, "entity": run.entity,
@@ -195,6 +285,13 @@ class nnUNetTrainerWandbImages(nnUNetTrainer):
         self.print_to_log_file(f"W&B run: {run.name} ({info['url']})")
 
     def _build_loss(self):
+        loss = self._build_global_loss()
+        if self.cc_weight:
+            self.print_to_log_file(f"loss: + {self.cc_weight} x CC-DiceCE (full resolution)")
+            return WithCCDiceCE(loss, self.cc_weight)
+        return loss
+
+    def _build_global_loss(self):
         loss = super()._build_loss()
         if self.tversky_alpha_beta is None:
             return loss
@@ -350,3 +447,12 @@ class nnUNetTrainerWandbImagesFG66_100epochs(nnUNetTrainerWandbImages_100epochs)
 class nnUNetTrainerWandbImagesTverskyFG66_100epochs(nnUNetTrainerWandbImages_100epochs):
     tversky_alpha_beta = (0.3, 0.7)
     oversample_fg = 0.66
+
+
+class nnUNetTrainerWandbImagesCC_100epochs(nnUNetTrainerWandbImages_100epochs):
+    cc_weight = 1.0
+
+
+class nnUNetTrainerWandbImagesTverskyCC_100epochs(nnUNetTrainerWandbImages_100epochs):
+    tversky_alpha_beta = (0.3, 0.7)
+    cc_weight = 1.0
