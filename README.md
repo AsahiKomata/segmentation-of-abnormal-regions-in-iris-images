@@ -178,6 +178,19 @@ for k in 0 1 2 3 4; do CUDA_VISIBLE_DEVICES=1 nnUNetv2_train 03$k 2d $k -tr nnUN
 python scripts/nnunet_eval.py --dataset 'Dataset03{fold}_IrisPasteFold{fold}' --trainer nnUNetTrainerWandbImagesTversky_100epochs
 ```
 
+Repeat with another random draw of the synthetic images (same settings, `--seed 100`) to check that
+the gain is not luck of one draw; the `Seed<N>` in the name tags the W&B runs `paste-seed100-...`:
+
+```bash
+python scripts/lesion_paste.py --raw $nnUNet_raw/Dataset002_IrisTissueHealthy --out-raw $nnUNet_raw \
+  --preprocessed $nnUNet_preprocessed --first-id 40 --name IrisPasteSeed100Fold --n-syn 200 --seed 100
+```
+
+Errors as images: `scripts/nnunet_inspect.py` writes plain | outlined zooms of every false-positive,
+missed and hit region (texture visible under the outline) and `regions.csv`; keep its output local.
+`nnunet_eval.py --min-gt-px 3` leaves GT regions under 3 px (label fragments) out of the
+lesion-region counts; use the same value for every method compared.
+
 ### Analysis region: iris without eyelids, pupil removed as a fitted ellipse
 
 `make_iris_roi.py` also writes `iris_open/`: the limbus circle minus the eyelid caps (convex-hull

@@ -11,7 +11,8 @@ for running on a server. Paths come from the nnUNet_raw / nnUNet_results environ
 
 Evaluation (per fold and pooled over folds): lesion Dice / recall / precision pooled over lesion
 pixels, healthy false-positive rate, and lesion-level detection: each connected GT region counts
-as found if any predicted pixel touches it (small lesions weigh as much as large ones here). With W&B, each fold's images and metrics go into that fold's
+as found if any predicted pixel touches it (small lesions weigh as much as large ones here;
+``--min-gt-px 3`` leaves out GT regions under 3 px, i.e. label fragments, from these counts). With W&B, each fold's images and metrics go into that fold's
 training run (wandb_run.json written by nnUNetTrainerWandbImages).
 
 Threshold sweep: reads validation/*.npz (needs training with --npz). The leave-one-fold-out line
@@ -25,6 +26,7 @@ runs named by older versions get the setting prefix when evaluated.
 import argparse
 import glob
 import json
+import re
 import os
 
 import cv2
@@ -33,6 +35,7 @@ import numpy as np
 THRESHOLDS = [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7]
 MAX_IMAGES = 32  # healthy false-positive images shown per fold (worst first)
 VIEW = 320  # centre crop shown in W&B (crop_iris.py --half 160 -> 320x320 of real image)
+MIN_GT_PX = 0  # --min-gt-px: GT regions smaller than this are not counted as lesion regions
 
 
 def setting_label(trainer_name, dataset_name=""):
@@ -41,6 +44,9 @@ def setting_label(trainer_name, dataset_name=""):
     prefix = "nnUNetTrainerWandbImages"
     tag = ("anommask-" if "AnomalyMask" in dataset_name else "anom-" if "Anomaly" in dataset_name
            else "paste-" if "Paste" in dataset_name else "")
+    seed = re.search(r"Seed(\d+)", dataset_name)  # lesion_paste.py --name IrisPasteSeed<N>Fold
+    if seed:
+        tag = tag[:-1] + f"-seed{seed.group(1)}-"
     if not trainer_name.startswith(prefix):
         return tag + trainer_name
     rest, epochs = trainer_name[len(prefix):], "1000"
@@ -81,7 +87,11 @@ def object_counts(gt, pred):
     """GT regions, GT regions touched by the prediction, predicted regions touching no GT"""
     gl, gn = components(gt)
     pl, pn = components(pred)
-    hit = len(set(np.unique(gl[pred])) - {0})
+    ids = set(range(1, gn + 1))
+    if MIN_GT_PX > 0:  # tiny label fragments: not counted (a prediction touching one is no false region)
+        ids = {i for i, a in enumerate(np.bincount(gl.ravel(), minlength=gn + 1)) if i and a >= MIN_GT_PX}
+        gn = len(ids)
+    hit = len((set(np.unique(gl[pred])) - {0}) & ids)
     fp = len(set(range(1, pn + 1)) - set(np.unique(pl[gt])))
     return gn, hit, fp
 
@@ -340,7 +350,12 @@ def main():
     ap.add_argument("--project", default=os.environ.get("nnUNet_wandb_project", "iris-abnseg"))
     ap.add_argument("--entity", default=os.environ.get("WANDB_ENTITY", ""))
     ap.add_argument("--group", default=None, help="W&B group for eval runs (default nnunet-2d-<trainer>)")
+    ap.add_argument("--min-gt-px", type=int, default=0,
+                    help="lesion-region counts ignore GT regions smaller than this (e.g. 3: 1-2 px label "
+                         "fragments); pixel metrics unchanged. Apply the same value to every method compared")
     args = ap.parse_args()
+    global MIN_GT_PX
+    MIN_GT_PX = args.min_gt_px
     trainers, group = args.trainer, args.group
 
     def ds(fold):  # --dataset may hold {fold}: one dataset per outer fold (patchcore_channel.py)
@@ -359,8 +374,8 @@ def main():
         import wandb
     results = []
     for t in trainers:
-        args.trainer, args.label = t, setting_label(t, args.dataset)
-        args.group = group or f"nnunet-{args.configuration}-{'anommask-' if 'AnomalyMask' in args.dataset else 'anom-' if 'Anomaly' in args.dataset else ''}{t}"
+        args.trainer, args.label = t, setting_label(t, args.dataset) + (f"-gt{MIN_GT_PX}px" if MIN_GT_PX else "")
+        args.group = group or f"nnunet-{args.configuration}-{setting_label('', args.dataset)}{t}"
         r = run_eval(args, make_paths(t), wandb)
         if r:
             results.append(r)

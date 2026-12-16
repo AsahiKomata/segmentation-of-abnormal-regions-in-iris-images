@@ -36,6 +36,7 @@ advance rather than tuned on validation:
 from __future__ import annotations
 
 import json
+import re
 import os
 
 import numpy as np
@@ -82,6 +83,9 @@ def setting_label(trainer_name: str, dataset_name: str = "") -> str:
     prefix = "nnUNetTrainerWandbImages"
     tag = ("anommask-" if "AnomalyMask" in dataset_name else "anom-" if "Anomaly" in dataset_name
            else "paste-" if "Paste" in dataset_name else "")
+    seed = re.search(r"Seed(\d+)", dataset_name)  # lesion_paste.py --name IrisPasteSeed<N>Fold
+    if seed:
+        tag = tag[:-1] + f"-seed{seed.group(1)}-"
     if not trainer_name.startswith(prefix):
         return tag + trainer_name
     rest = trainer_name[len(prefix):]
