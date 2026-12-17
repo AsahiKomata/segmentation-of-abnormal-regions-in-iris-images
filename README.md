@@ -288,6 +288,53 @@ python scripts/classical_baseline.py --raw nnunet/raw/Dataset002_IrisTissueHealt
   --hist outputs/classical/hist_D.png
 ```
 
+#### Unwrapped iris and the "valley" score
+
+`scripts/polar_iris.py` unwraps the iris between the fitted pupil ellipse and the limbus circle
+into a 720 (angle) x 96 (radius) rectangle (Daugman rubber sheet; needs `iris_mask` and
+`open_mask` from `add_iris_mask.py`, made from `iris_open` and `open`). 99.7 % of the Tissue GT
+lies in that band. Along a ring, large lesions are wide flat troughs and the thin ones of 0074
+narrow dips, while healthy texture only wiggles by about +-10-15 grey levels.
+`polar_iris.valley_score` measures how far a pixel sinks below *both* sides of it (flank widths
+4-64 deg, in ring MADs). Inside the mask it separates lesion from normal pixels slightly better
+than the global z (pixel AUC 0.927 vs 0.909). Used alone it paints lesions poorly, because the
+middle of a wide lesion scores lower than its rim, so it serves as a seed below.
+
+```bash
+python scripts/polar_iris.py --sheets --export   # outputs/polar/: polar.npz, geometry.csv, PNGs, sheets (local only)
+```
+
+#### Adding classical detections to nnU-Net
+
+`scripts/classical_union.py` ORs a classical detector into an nnU-Net trainer's validation
+predictions. The detector is either the dark z (`dark (k, amin)`) or blobs of the dark z that
+contain a valley seed (`valley (kh, kl, amin)`). The script picks the setting per outer fold on
+the other folds: best pooled Dice among the settings whose healthy-image FP rate is within
+`--fp-budget`, with "nnU-Net alone" always allowed. Tissue, metrics as above:
+
+| | Dice | NSD | regions found | healthy FP |
+|---|---|---|---|---|
+| Tversky alone | 0.562 | 0.443 | 35/133 | 2.7 % |
+| Tversky + classical, budget 5 % | 0.606 | 0.511 | 40/133 | 5.5 % |
+| Tversky + classical, budget 10 % | 0.613 | 0.518 | 43/133 | 12.9 % |
+| TverskyCC alone (folds 1-4) | 0.650 | 0.477 | 31/123 | 2.5 % |
+| TverskyCC + classical, budget 5 % | 0.675 | 0.515 | 36/123 | 8.5 % |
+| TverskyCC + classical, budget 10 % | 0.694 | 0.541 | 39/123 | 11.1 % |
+
+The gain comes from 300-1000 px lesions (Tversky 8/40 -> 13-16/40) and from 0098 (0/14 -> 5-6/14).
+Lesions under 300 px and subjects 0069 and 0074 stay missed at these budgets. On held-out folds
+the healthy FP rate overshoots the budget chosen on the other folds.
+
+The same idea does not carry over to Obstruction (Dataset006). Neither grey level nor local
+texture separates those regions from the iris: pixel AUC 0.55, and texture is *higher* inside
+them. They are a mix of lens-edge arcs, fluid levels, corneal haze and torn iris. The fitted
+pupil and limbus also fail on several of those eyes.
+
+```bash
+python scripts/classical_union.py --fp-budget 0.05 \
+  --preds outputs/server_preds/Dataset002_IrisTissueHealthy/nnUNetTrainerWandbImagesTversky_100epochs__nnUNetPlans__2d
+```
+
 ### Analysis region: iris without eyelids, pupil removed as a fitted ellipse
 
 `make_iris_roi.py` also writes `iris_open/`: the limbus circle minus the eyelid caps (convex-hull
