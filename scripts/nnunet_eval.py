@@ -18,6 +18,17 @@ training run (wandb_run.json written by nnUNetTrainerWandbImages).
 Threshold sweep: reads validation/*.npz (needs training with --npz). The leave-one-fold-out line
 picks each fold's threshold on the other folds only, so it is the honest estimate.
 
+Boundary tolerance: ``nsd`` is the normalized surface Dice (Nikolov et al. 2021) with tolerance
+``--tolerance`` px (default 5, half the ~10 px pen stroke of the annotations): the share of the
+predicted and GT contours that lie within the tolerance of the other contour, over lesion images
+(pooled over contour pixels, and as a mean over images). It is reported next to the pixel Dice,
+not instead of it.
+
+Ensemble: ``--ensemble 'Dataset04{fold}_IrisPasteSeed100Fold{fold}:nnUNetTrainerWandbImagesTversky_100epochs'``
+averages the validation probabilities (*.npz) of the main model and the listed models (same
+validation cases) and thresholds the mean at 0.5; the sweep uses the mean too. Ensemble runs are
+logged as separate W&B eval runs (``<setting>-ens<n>``), not into a training run.
+
 With several --trainer values, a comparison of the settings (per-fold Dice, mean over folds,
 pooled metrics, lesion regions found) is printed and logged to W&B as ``compare-<settings>``.
 Runs are named by setting (``tversky-100ep-fold0-...``, ``baseline-100ep-cv-summary``); training
@@ -36,6 +47,7 @@ THRESHOLDS = [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7]
 MAX_IMAGES = 32  # healthy false-positive images shown per fold (worst first)
 VIEW = 320  # centre crop shown in W&B (crop_iris.py --half 160 -> 320x320 of real image)
 MIN_GT_PX = 0  # --min-gt-px: GT regions smaller than this are not counted as lesion regions
+TOL = 5.0  # --tolerance: boundary tolerance (px) of the normalized surface Dice
 
 
 def setting_label(trainer_name, dataset_name=""):
@@ -47,6 +59,8 @@ def setting_label(trainer_name, dataset_name=""):
     seed = re.search(r"Seed(\d+)", dataset_name)  # lesion_paste.py --name IrisPasteSeed<N>Fold
     if seed:
         tag = tag[:-1] + f"-seed{seed.group(1)}-"
+    if "ZeroFix" in dataset_name:  # crop_iris.py without --keep-zeros: no zero pixels inside the image
+        tag += "zfix-"
     if not trainer_name.startswith(prefix):
         return tag + trainer_name
     rest, epochs = trainer_name[len(prefix):], "1000"
@@ -96,21 +110,72 @@ def object_counts(gt, pred):
     return gn, hit, fp
 
 
-def evaluate(base, raw, subjects, fold):
+def contour(mask):
+    """boundary pixels of a mask: mask minus its 3x3 erosion (pixels on the image edge count too)"""
+    m = mask.astype(np.uint8)
+    er = cv2.erode(np.pad(m, 1), np.ones((3, 3), np.uint8))[1:-1, 1:-1]
+    return mask & (er == 0)
+
+
+def surface_counts(gt, pred, tol):
+    """(GT contour px within tol of the predicted contour, predicted contour px within tol of the GT
+    contour, GT contour px, predicted contour px): the parts of the normalized surface Dice"""
+    bg, bp = contour(gt), contour(pred)
+    ng, npx = int(bg.sum()), int(bp.sum())
+    if not ng or not npx:
+        return 0, 0, ng, npx
+
+    def dist_to(b):  # distance of every pixel to the nearest pixel of contour b
+        return cv2.distanceTransform((~b).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    return int((dist_to(bp)[bg] <= tol).sum()), int((dist_to(bg)[bp] <= tol).sum()), ng, npx
+
+
+def case_names(base, fold, ext):
+    return [os.path.basename(p)[:-len(ext)] for p in sorted(glob.glob(f"{base}/fold_{fold}/validation/*{ext}"))]
+
+
+def predictions(bases, fold):
+    """(case, binary prediction) over the validation cases. One model: nnU-Net's own PNG.
+    Several (ensemble): mean of the saved probabilities, thresholded at 0.5."""
+    if len(bases) == 1:
+        for case in case_names(bases[0], fold, ".png"):
+            yield case, cv2.imread(f"{bases[0]}/fold_{fold}/validation/{case}.png", cv2.IMREAD_GRAYSCALE) > 0
+        return
+    for case, prob in probabilities(bases, fold):
+        yield case, prob >= 0.5
+
+
+def probabilities(bases, fold):
+    """(case, foreground probability), averaged over the models in bases (same validation cases)"""
+    cases = case_names(bases[0], fold, ".npz")
+    for b in bases[1:]:
+        other = case_names(b, fold, ".npz")
+        if other != cases:
+            raise SystemExit(f"fold {fold}: validation cases differ between {bases[0]} and {b} "
+                             f"({len(cases)} vs {len(other)})")
+    for case in cases:
+        yield case, np.mean([np.load(f"{b}/fold_{fold}/validation/{case}.npz")["probabilities"][1].squeeze()
+                             for b in bases], axis=0)
+
+
+def evaluate(bases, raw, subjects, fold):
     rows, tp, fp, fn = [], 0, 0, 0
-    for p in sorted(glob.glob(f"{base}/fold_{fold}/validation/*.png")):
-        case = os.path.basename(p)[:-4]
-        pred = cv2.imread(p, cv2.IMREAD_GRAYSCALE) > 0
+    surf = np.zeros(4, np.int64)
+    for case, pred in predictions(bases, fold):
         gt = cv2.imread(f"{raw}/labelsTr/{case}.png", cv2.IMREAD_GRAYSCALE) > 0
         img = cv2.imread(f"{raw}/imagesTr/{case}_0000.png", cv2.IMREAD_GRAYSCALE)
         a, b, c = int((pred & gt).sum()), int((pred & ~gt).sum()), int((~pred & gt).sum())
         lesion = bool(gt.any())
+        nsd = float("nan")
         if lesion:
             tp, fp, fn = tp + a, fp + b, fn + c
+            s = surface_counts(gt, pred, TOL)
+            surf += s
+            nsd = ratio(s[0] + s[1], s[2] + s[3])
         dice = 2 * a / (2 * a + b + c) if (a + b + c) else 1.0
         n_gt, n_hit, n_fp = object_counts(gt, pred)
         rows.append(dict(case=case, subject=subjects.get(case, "?"), lesion=lesion, dice=dice,
-                         recall=ratio(a, a + c), precision=ratio(a, a + b), tp=a, fp=b, fn=c,
+                         recall=ratio(a, a + c), precision=ratio(a, a + b), nsd=nsd, tp=a, fp=b, fn=c,
                          gt_regions=n_gt, found_regions=n_hit, fp_regions=n_fp,
                          pred_px=int(pred.sum()), gt_px=int(gt.sum()), img=img, gt=gt, pred=pred))
     healthy = [r for r in rows if not r["lesion"]]
@@ -121,17 +186,21 @@ def evaluate(base, raw, subjects, fold):
              lesion_recall_pooled=ratio(tp, tp + fn),  # share of lesion pixels found
              lesion_precision_pooled=ratio(tp, tp + fp),  # share of predicted pixels that are lesion
              lesion_dice_mean=float(np.mean([r["dice"] for r in rows if r["lesion"]])) if n_lesion else float("nan"),
+             # boundary tolerance TOL px: pooled over contour pixels and mean over lesion images
+             nsd_pooled=ratio(int(surf[0] + surf[1]), int(surf[2] + surf[3])),
+             nsd_mean=float(np.mean([r["nsd"] for r in rows if r["lesion"]])) if n_lesion else float("nan"),
              healthy_fp_rate=float(np.mean([r["pred_px"] > 0 for r in healthy])) if healthy else float("nan"),
              healthy_fp_px_mean=float(np.mean([r["pred_px"] for r in healthy])) if healthy else float("nan"),
              # lesion level: share of GT regions touched by the prediction; false regions per image
              region_detect_rate=ratio(obj["found_regions"], obj["gt_regions"]),
              fp_regions_per_image=ratio(obj["fp_regions"], len(rows)), **obj)
-    return m, rows, (tp, fp, fn)
+    return m, rows, (tp, fp, fn), surf
 
 
 def log_fold(wandb, args, base, fold, m, rows):
+    """base None (ensemble): a separate eval run instead of the fold's training run"""
     info_p = f"{base}/fold_{fold}/wandb_run.json"  # written by nnUNetTrainerWandbImages
-    if os.path.exists(info_p):  # log into the training run of this fold
+    if base and os.path.exists(info_p):  # log into the training run of this fold
         info = json.load(open(info_p))
         run = wandb.init(project=info["project"], entity=info["entity"] or None, id=info["id"], resume="must",
                          reinit="finish_previous")
@@ -163,7 +232,7 @@ def log_fold(wandb, args, base, fold, m, rows):
              "val/lesion_overlay": [wimg(r, True) for r in lesion],
              "val/healthy_false_positive_overlay": [wimg(r, True) for r in healthy_fp[:MAX_IMAGES]]}
     media = {k: v for k, v in media.items() if v}
-    cols = ["case", "subject", "lesion", "dice", "recall", "precision", "tp", "fp", "fn", "pred_px", "gt_px",
+    cols = ["case", "subject", "lesion", "dice", "recall", "precision", "nsd", "tp", "fp", "fn", "pred_px", "gt_px",
             "gt_regions", "found_regions", "fp_regions"]
     table = wandb.Table(columns=cols, data=[[r[k] for k in cols] for r in rows])
     run.log({**media, "val/per_image": table, **{f"eval/{k}": v for k, v in m.items() if k != "fold"}})
@@ -171,34 +240,45 @@ def log_fold(wandb, args, base, fold, m, rows):
     run.finish()
 
 
+def has_preds(bases, fold):
+    ext = ".png" if len(bases) == 1 else ".npz"
+    return all(glob.glob(f"{b}/fold_{fold}/validation/*{ext}") for b in bases)
+
+
 def run_eval(args, paths, wandb):
-    """paths(fold) -> (results folder of the trainer, raw dataset folder) of that fold"""
+    """paths(fold) -> (list of results folders: the model, or the ensemble members; raw dataset folder)"""
     subjects = json.load(open(f"{paths(args.folds[0])[1]}/case_subjects.json"))
     all_tp = all_fp = all_fn = 0
+    all_surf = np.zeros(4, np.int64)
     summary = []
-    print(f"== evaluation of {args.label} (threshold 0.5, nnU-Net's own predictions)")
+    src = "nnU-Net's own predictions" if len(paths(args.folds[0])[0]) == 1 else \
+        f"mean probability of {len(paths(args.folds[0])[0])} models"
+    print(f"== evaluation of {args.label} (threshold 0.5, {src}; NSD tolerance {TOL:g} px)")
     for fold in args.folds:
-        base, raw = paths(fold)
-        if not glob.glob(f"{base}/fold_{fold}/validation/*.png"):
-            print("fold", fold, "has no validation predictions yet")
+        bases, raw = paths(fold)
+        if not has_preds(bases, fold):
+            print("fold", fold, "has no validation predictions yet" + (" (*.npz)" if len(bases) > 1 else ""))
             continue
-        m, rows, (tp, fp, fn) = evaluate(base, raw, subjects, fold)
+        m, rows, (tp, fp, fn), surf = evaluate(bases, raw, subjects, fold)
         all_tp, all_fp, all_fn = all_tp + tp, all_fp + fp, all_fn + fn
+        all_surf += surf
         summary.append(m)
         print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items()})
         if wandb:
-            log_fold(wandb, args, base, fold, m, rows)
+            log_fold(wandb, args, bases[0] if len(bases) == 1 else None, fold, m, rows)
     if not summary:
         return None
     pooled = ratio(2 * all_tp, 2 * all_tp + all_fp + all_fn)
     fp_rate = float(np.average([m["healthy_fp_rate"] for m in summary], weights=[m["n_healthy"] for m in summary]))
     recall, precision = ratio(all_tp, all_tp + all_fn), ratio(all_tp, all_tp + all_fp)
+    nsd = ratio(int(all_surf[0] + all_surf[1]), int(all_surf[2] + all_surf[3]))
     obj = {k: sum(m[k] for m in summary) for k in ("gt_regions", "found_regions", "fp_regions")}
     detect = ratio(obj["found_regions"], obj["gt_regions"])
     fp_reg = ratio(obj["fp_regions"], sum(m["n"] for m in summary))
     folds = "".join(str(m["fold"]) for m in summary)
     print(f"ALL FOLDS {folds}: lesion Dice pooled {pooled:.4f} | recall {recall:.4f} | precision {precision:.4f} "
           f"| healthy FP rate {fp_rate:.3f}")
+    print(f"  surface Dice (NSD, tolerance {TOL:g} px) pooled {nsd:.4f}")
     print(f"  lesion regions found {obj['found_regions']}/{obj['gt_regions']} ({detect:.3f}) "
           f"| false regions {obj['fp_regions']} ({fp_reg:.3f} per image)")
     if wandb:
@@ -208,23 +288,21 @@ def run_eval(args, paths, wandb):
                          config={"setting": args.label, "trainer": args.trainer, "folds": folds})
         run.log({"cv/lesion_dice_pooled": pooled, "cv/lesion_recall_pooled": recall,
                  "cv/lesion_precision_pooled": precision, "cv/healthy_fp_rate": fp_rate,
-                 "cv/region_detect_rate": detect, "cv/fp_regions_per_image": fp_reg,
+                 "cv/region_detect_rate": detect, "cv/nsd_pooled": nsd, "cv/fp_regions_per_image": fp_reg,
                  "cv/per_fold": wandb.Table(dataframe=pd.DataFrame(summary))})
         print(f"  cv summary -> {run.url}")
         run.finish()
     return dict(setting=args.label, folds=folds, per_fold=summary, dice_pooled=pooled,
                 dice_fold_mean=float(np.mean([m["lesion_dice_pooled"] for m in summary])),
-                recall=recall, precision=precision, region_detect_rate=detect,
+                recall=recall, precision=precision, nsd=nsd, region_detect_rate=detect,
                 regions=f"{obj['found_regions']}/{obj['gt_regions']}", fp_regions_per_image=fp_reg,
                 healthy_fp_rate=fp_rate)
 
 
-def fold_counts(base, raw, fold):
+def fold_counts(bases, raw, fold):
     """per threshold: pooled TP/FP/FN over lesion images, #healthy with any FP, #healthy, FP px"""
     out = {t: dict(tp=0, fp=0, fn=0, h_any=0, h_n=0, h_px=0) for t in THRESHOLDS}
-    for f in sorted(glob.glob(f"{base}/fold_{fold}/validation/*.npz")):
-        case = os.path.basename(f)[:-4]
-        prob = np.load(f)["probabilities"][1].squeeze()
+    for case, prob in probabilities(bases, fold):
         gt = cv2.imread(f"{raw}/labelsTr/{case}.png", cv2.IMREAD_GRAYSCALE) > 0
         for t in THRESHOLDS:
             pred, c = prob >= t, out[t]
@@ -251,7 +329,7 @@ def add(cs):
 
 def run_sweep(args, paths, wandb):
     per_fold = {f: fold_counts(*paths(f), f) for f in args.folds
-                if glob.glob(f"{paths(f)[0]}/fold_{f}/validation/*.npz")}
+                if all(glob.glob(f"{b}/fold_{f}/validation/*.npz") for b in paths(f)[0])}
     print(f"\n== threshold sweep of {args.label}")
     if not per_fold:
         print("no validation probabilities (*.npz) yet: train with --npz")
@@ -304,22 +382,22 @@ def compare(results, args, wandb):
     folds = sorted({m["fold"] for r in results for m in r["per_fold"]})
     head = f"{'setting':22s}" + "".join(f" f{f:<5d}" for f in folds)
     print("\n== comparison (lesion Dice per fold at threshold 0.5)")
-    print(head + "   mean  pooled  recall  prec  regions found     healthyFP")
+    print(head + "   mean  pooled  recall  prec    NSD  regions found     healthyFP")
     for r in results:
         by = {m["fold"]: m["lesion_dice_pooled"] for m in r["per_fold"]}
         cells = "".join(f" {by[f]:6.3f}" if f in by else "      -" for f in folds)
         print(f"{r['setting']:22s}{cells} {r['dice_fold_mean']:6.3f} {r['dice_pooled']:7.3f} {r['recall']:7.3f}"
-              f" {r['precision']:5.3f} {r['regions']:>8s} ({r['region_detect_rate']:.3f}) {r['healthy_fp_rate']:9.3f}")
+              f" {r['precision']:5.3f} {r['nsd']:6.3f} {r['regions']:>8s} ({r['region_detect_rate']:.3f}) {r['healthy_fp_rate']:9.3f}")
     if any(r["folds"] != results[0]["folds"] for r in results):
         print("note: settings were evaluated on different folds; compare only matching folds")
     if not wandb:
         return
-    cols = ["setting", "folds", "dice_fold_mean", "dice_pooled", "recall", "precision", "region_detect_rate",
+    cols = ["setting", "folds", "dice_fold_mean", "dice_pooled", "recall", "precision", "nsd", "region_detect_rate",
             "regions", "fp_regions_per_image", "healthy_fp_rate"] + [f"dice_fold{f}" for f in folds]
     data = []
     for r in results:
         by = {m["fold"]: m["lesion_dice_pooled"] for m in r["per_fold"]}
-        data.append([r[c] for c in cols[:10]] + [by.get(f, float("nan")) for f in folds])
+        data.append([r[c] for c in cols[:11]] + [by.get(f, float("nan")) for f in folds])
     labels = [r["setting"] for r in results]
     run = wandb.init(project=args.project, entity=args.entity or None, group="compare",
                      name="compare-" + "-vs-".join(labels), job_type="compare", reinit="finish_previous",
@@ -327,7 +405,7 @@ def compare(results, args, wandb):
     table = wandb.Table(columns=cols, data=data)
     log = {"compare/table": table}
     for key, title in (("dice_fold_mean", "lesion Dice, mean over folds"), ("dice_pooled", "lesion Dice, pooled"),
-                       ("recall", "lesion recall, pooled"), ("region_detect_rate", "lesion regions found"),
+                       ("recall", "lesion recall, pooled"), ("nsd", f"surface Dice, tolerance {TOL:g} px"), ("region_detect_rate", "lesion regions found"),
                        ("healthy_fp_rate", "healthy images with false positives")):
         log[f"compare/{key}"] = wandb.plot.bar(table, "setting", key, title=title)
     run.log(log)
@@ -353,18 +431,34 @@ def main():
     ap.add_argument("--min-gt-px", type=int, default=0,
                     help="lesion-region counts ignore GT regions smaller than this (e.g. 3: 1-2 px label "
                          "fragments); pixel metrics unchanged. Apply the same value to every method compared")
+    ap.add_argument("--tolerance", type=float, default=5.0,
+                    help="boundary tolerance (px) of the normalized surface Dice (default 5: half the pen stroke)")
+    ap.add_argument("--ensemble", nargs="+", default=[], metavar="DATASET:TRAINER",
+                    help="average the validation probabilities with these models (dataset may hold {fold}); "
+                         "needs --npz predictions of every model")
     args = ap.parse_args()
-    global MIN_GT_PX
-    MIN_GT_PX = args.min_gt_px
+    global MIN_GT_PX, TOL
+    MIN_GT_PX, TOL = args.min_gt_px, args.tolerance
     trainers, group = args.trainer, args.group
 
     def ds(fold):  # --dataset may hold {fold}: one dataset per outer fold (patchcore_channel.py)
         return args.dataset.format(fold=fold)
 
+    def result_dir(dataset, trainer, fold):
+        return os.path.join(os.environ["nnUNet_results"], dataset.format(fold=fold),
+                            f"{trainer}__{args.plans}__{args.configuration}")
+    extra = []
+    for e in args.ensemble:
+        if ":" not in e:
+            raise SystemExit(f"--ensemble wants DATASET:TRAINER, got {e}")
+        extra.append(e.split(":", 1))
+    if extra and len(trainers) > 1:
+        raise SystemExit("--ensemble works with one --trainer")
+
     def make_paths(t):
-        return lambda fold: (os.path.join(os.environ["nnUNet_results"], ds(fold), f"{t}__{args.plans}__{args.configuration}"),
+        return lambda fold: ([result_dir(args.dataset, t, fold)] + [result_dir(d, tr, fold) for d, tr in extra],
                              os.path.join(os.environ["nnUNet_raw"], ds(fold)))
-    missing = sorted({make_paths(t)(f)[0] for t in trainers for f in args.folds if not os.path.isdir(make_paths(t)(f)[0])})
+    missing = sorted({b for t in trainers for f in args.folds for b in make_paths(t)(f)[0] if not os.path.isdir(b)})
     if missing and "{fold}" not in args.dataset:
         raise SystemExit("no results folder: " + ", ".join(missing))
     for m in missing:
@@ -375,6 +469,8 @@ def main():
     results = []
     for t in trainers:
         args.trainer, args.label = t, setting_label(t, args.dataset) + (f"-gt{MIN_GT_PX}px" if MIN_GT_PX else "")
+        if extra:
+            args.label += f"-ens{1 + len(extra)}"
         args.group = group or f"nnunet-{args.configuration}-{setting_label('', args.dataset)}{t}"
         r = run_eval(args, make_paths(t), wandb)
         if r:
