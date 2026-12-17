@@ -188,6 +188,8 @@ python scripts/lesion_paste.py --raw $nnUNet_raw/Dataset002_IrisTissueHealthy --
 
 Errors as images: `scripts/nnunet_inspect.py` writes plain | outlined zooms of every false-positive,
 missed and hit region (texture visible under the outline) and `regions.csv`; keep its output local.
+`scripts/region_stats.py <inspect folder>` summarises its `regions.csv`: GT regions found by NIR
+visibility (|contrast| >= 5 grey levels) and size, and k-means groups of the false-positive regions.
 `nnunet_eval.py --min-gt-px 3` leaves GT regions under 3 px (label fragments) out of the
 lesion-region counts; use the same value for every method compared.
 
