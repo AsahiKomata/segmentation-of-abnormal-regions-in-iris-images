@@ -191,6 +191,20 @@ missed and hit region (texture visible under the outline) and `regions.csv`; kee
 `nnunet_eval.py --min-gt-px 3` leaves GT regions under 3 px (label fragments) out of the
 lesion-region counts; use the same value for every method compared.
 
+Ensemble of the two paste draws (mean of the saved validation probabilities, threshold 0.5; logged
+as `...-ens2`), with no extra training:
+
+```bash
+python scripts/nnunet_eval.py --dataset 'Dataset03{fold}_IrisPasteFold{fold}' \
+  --trainer nnUNetTrainerWandbImagesTversky_100epochs \
+  --ensemble 'Dataset04{fold}_IrisPasteSeed100Fold{fold}:nnUNetTrainerWandbImagesTversky_100epochs'
+```
+
+Every evaluation also prints the normalized surface Dice (`NSD`, Nikolov et al. 2021): the share of
+predicted and GT contour pixels within `--tolerance` px (default 5) of the other contour. The
+annotations were drawn with a pen about 10 px wide, so 5 px is half a stroke; NSD is reported next
+to the pixel Dice, not instead of it.
+
 ### Obstruction category (separate dataset, not mixed with Tissue)
 
 Same pipeline on `Obstruction_GT` (223 images, 31 subjects; lesions about 5x larger than Tissue,
@@ -209,6 +223,22 @@ python scripts/crop_iris.py --limbus outputs/iris_roi_obstruction/limbus.csv --h
   --src roi=outputs/iris_roi_obstruction/roi --out outputs/crop512_obstruction
 python scripts/to_nnunet.py --crops outputs/crop512_obstruction --crops outputs/crop512_healthy \
   --id 5 --name IrisObstructionHealthy --raw $nnUNet_raw --preprocessed $nnUNet_preprocessed --folds 5
+```
+
+Zero pixels: nnU-Net takes 0 as padding, and in 2D its hole filling does not reach zeros inside the
+image, so the zero-valued noise pixels in the pupil (median about 1,600 per crop) were left out of
+the normalisation and showed as grey dots in the black pupil. `crop_iris.py` now raises in-image
+zeros to 1 (`--keep-zeros` reproduces the earlier crops). Dataset006 is Dataset005 rebuilt this
+way: same cases, labels and folds; W&B runs are tagged `obs-zfix-`.
+
+```bash
+python scripts/crop_iris.py --limbus outputs/iris_roi_obstruction/limbus.csv --half 160 \
+  --src image=<Obstruction_GT>/Obstructions --src mask=<Obstruction_GT>/Mask \
+  --out outputs/crop512_obstruction_zerofix
+python scripts/crop_iris.py --limbus outputs/iris_roi_healthy/limbus.csv --half 160 \
+  --src image=<Healthy> --out outputs/crop512_healthy_zerofix
+python scripts/to_nnunet.py --crops outputs/crop512_obstruction_zerofix --crops outputs/crop512_healthy_zerofix \
+  --id 6 --name IrisObstructionHealthyZeroFix --raw $nnUNet_raw --preprocessed $nnUNet_preprocessed --folds 5
 ```
 
 ### Analysis region: iris without eyelids, pupil removed as a fitted ellipse

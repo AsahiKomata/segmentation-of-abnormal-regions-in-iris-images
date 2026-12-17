@@ -86,6 +86,8 @@ def setting_label(trainer_name: str, dataset_name: str = "") -> str:
     seed = re.search(r"Seed(\d+)", dataset_name)  # lesion_paste.py --name IrisPasteSeed<N>Fold
     if seed:
         tag = tag[:-1] + f"-seed{seed.group(1)}-"
+    if "ZeroFix" in dataset_name:  # crop_iris.py without --keep-zeros: no zero pixels inside the image
+        tag += "zfix-"
     if not trainer_name.startswith(prefix):
         return tag + trainer_name
     rest = trainer_name[len(prefix):]
