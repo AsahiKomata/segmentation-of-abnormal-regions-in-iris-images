@@ -33,6 +33,18 @@ How one lesion is pasted (values fixed in advance, not tuned on validation):
   such as many small lesions together, one shared angle / scale / gain), else 1-6 single lesions
   from any training subjects (each its own transform).
 
+Harder variants (both off by default; values fixed in advance):
+- ``--lesion-targets P``: with probability P a synthetic image is made from a *lesion* image of a
+  fold-k training subject instead of a healthy one. Its own lesions and labels stay; only lesions of
+  other subjects are pasted into it, and not over its own lesions. This is closer to what the model
+  sees in use, where an upstream classifier passes only eyes with a lesion.
+- ``--hard-place P``: with probability P a single pasted lesion is put at a random point of the
+  "hard zone" of the target instead of keeping its polar position: iris pixels within
+  ``HARD_EDGE`` px of the outer edge of the iris mask (limbus and eyelid margins, where lid
+  shadows fall) or within ``HARD_SPEC`` px of a specular reflection (grey >= ``SPEC_GREY``). The
+  lesion is turned so that it keeps its orientation to the iris centre. Lesion sets keep their
+  polar placement.
+
 Outputs (images included -> keep local, they show irises): the datasets, ``paste_info.json`` (per
 synthetic image: target, sources, transforms), and with ``--preview`` a contact sheet per fold
 (red = pasted label outline).
@@ -56,6 +68,9 @@ import numpy as np
 SCALE_MIN, SCALE_MAX = 0.5, 1.6  # log-uniform lesion scale
 MIN_VISIBLE = 5.0  # mean grey-level change inside a pasted lesion, else re-drawn (~ faintest real lesions)
 MIN_INSIDE = 0.85  # share of a pasted lesion that must fall inside the iris mask (else re-drawn)
+HARD_EDGE = 12  # --hard-place: px from the outer edge of the iris mask (limbus / eyelid margin)
+HARD_SPEC = 15  # --hard-place: px around a specular reflection
+SPEC_GREY = 230  # grey level of a specular reflection
 
 
 def load(raw: Path, mask_name: str):
@@ -77,6 +92,17 @@ def load(raw: Path, mask_name: str):
 def iris_radius(iris: np.ndarray, centre: tuple[float, float]) -> float:
     yy, xx = np.nonzero(iris)
     return float(np.percentile(np.hypot(yy - centre[1], xx - centre[0]), 99))
+
+
+def hard_zone(img, iris, centre, r_iris):
+    """iris pixels near the outer mask edge (limbus, lid margins) or near a specular reflection"""
+    m = iris.astype(np.uint8)
+    edge_dist = cv2.distanceTransform(np.pad(m, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    yy, xx = np.mgrid[:iris.shape[0], :iris.shape[1]]
+    outer = np.hypot(yy - centre[1], xx - centre[0]) > 0.6 * r_iris  # not the pupil side of the mask
+    spec = cv2.dilate((img >= SPEC_GREY).astype(np.uint8), cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * HARD_SPEC + 1, 2 * HARD_SPEC + 1))) > 0
+    return iris & ((outer & (edge_dist <= HARD_EDGE)) | spec)
 
 
 def build_bank(data, cases, centre, min_area, margin=10):
@@ -123,11 +149,17 @@ def warp(patch, off, angle_deg, scale, flip, dst_xy, shape, border):
                           borderMode=cv2.BORDER_CONSTANT, borderValue=border)
 
 
-def paste_one(out, label, iris, r_iris, centre, les, rng, rot, scale, gain, flip, max_tries=20):
+def paste_one(out, label, iris, r_iris, centre, les, rng, rot, scale, gain, flip, max_tries=20, hard=None):
+    """hard: (ys, xs) of the hard zone -> the lesion centroid goes to a random point of it"""
     for _ in range(max_tries):
-        theta = les["angle"] + rot
-        r = max(0.05, les["r_norm"] + rng.uniform(-0.08, 0.08)) * r_iris
-        dst = (centre[0] + r * np.cos(theta), centre[1] + r * np.sin(theta))
+        if hard is not None:
+            j = rng.integers(len(hard[0]))
+            dst = (float(hard[1][j]), float(hard[0][j]))
+            rot = float(np.arctan2(dst[1] - centre[1], dst[0] - centre[0])) - les["angle"]
+        else:
+            theta = les["angle"] + rot
+            r = max(0.05, les["r_norm"] + rng.uniform(-0.08, 0.08)) * r_iris
+            dst = (centre[0] + r * np.cos(theta), centre[1] + r * np.sin(theta))
         m = warp(les["mask"], les["off"], -np.degrees(rot), scale, flip, dst, out.shape, 0.0)
         lab = m >= 0.5
         if lab.sum() < 4:
@@ -148,17 +180,27 @@ def paste_one(out, label, iris, r_iris, centre, les, rng, rot, scale, gain, flip
         label |= kept
         return dict(case=les["case"], area=les["area"], rot_deg=round(float(np.degrees(rot)), 1),
                     scale=round(float(scale), 3), gain=round(float(gain), 3), flip=bool(flip),
-                    pasted_px=int(kept.sum()))
+                    pasted_px=int(kept.sum()), hard=hard is not None)
     return None
 
 
 def synth(target, bank, by_image, rng, centre, args):
+    """paste into target. A lesion target keeps its own lesions and labels, pasted ones may not
+    overlap them, and its own subject's lesions are not used. (Healthy targets draw from the whole
+    bank, as in the first version, so the default options reproduce the earlier datasets.)"""
     out = target["img"].astype(np.float32)
-    label = np.zeros(out.shape, bool)
+    label = target["gt"].copy()
     iris, r_iris = target["iris"], iris_radius(target["iris"], centre)
+    own = target["subject"] if target["gt"].any() else None
+    pool = [i for i, b in enumerate(bank) if b["subject"] != own]
+    images = [c for c in by_image if bank[by_image[c][0]]["subject"] != own]
+    hz = None
+    if args.hard_place > 0:
+        ys, xs = np.nonzero(hard_zone(target["img"], iris, centre, r_iris))
+        hz = (ys, xs) if len(ys) else None
     placed = []
-    if rng.random() < 0.5:  # the whole lesion set of one source image, one shared transform
-        src = list(by_image)[rng.integers(len(by_image))]
+    if rng.random() < 0.5 and images:  # the whole lesion set of one source image, one shared transform
+        src = images[rng.integers(len(images))]
         rot, scale = rng.uniform(0, 2 * np.pi), float(np.exp(rng.uniform(np.log(SCALE_MIN), np.log(SCALE_MAX))))
         gain, flip = rng.uniform(0.5, 1.3), rng.random() < 0.5
         for i in by_image[src]:
@@ -168,10 +210,11 @@ def synth(target, bank, by_image, rng, centre, args):
         mode = "set"
     else:
         for _ in range(int(rng.integers(1, 7))):
-            les = bank[rng.integers(len(bank))]
+            les = bank[pool[rng.integers(len(pool))]]
+            hard = hz if hz is not None and rng.random() < args.hard_place else None
             p = paste_one(out, label, iris, r_iris, centre, les, rng, rng.uniform(0, 2 * np.pi),
                           float(np.exp(rng.uniform(np.log(SCALE_MIN), np.log(SCALE_MAX)))), rng.uniform(0.5, 1.3),
-                          rng.random() < 0.5)
+                          rng.random() < 0.5, hard=hard)
             if p:
                 placed.append(p)
         mode = "single"
@@ -205,6 +248,10 @@ def main():
     ap.add_argument("--min-area", type=int, default=10, help="smallest label component used as a source lesion")
     ap.add_argument("--iris-mask", default="iris_mask", help="mask folder in --raw (iris without lids and pupil)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--lesion-targets", type=float, default=0.0,
+                    help="share of synthetic images made from lesion images of other training subjects")
+    ap.add_argument("--hard-place", type=float, default=0.0,
+                    help="share of single pasted lesions put near the outer iris edge / reflections")
     ap.add_argument("--preview", help="folder for contact sheets of synthetic images (local only)")
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
@@ -227,7 +274,9 @@ def main():
         bank, by_image = build_bank(data, train, centre, args.min_area)
         assert not {b["subject"] for b in bank} & val_subjects, "leak: a validation subject in the lesion bank"
         targets = [c for c in train if not data[c]["gt"].any()]
-        assert not {data[c]["subject"] for c in targets} & val_subjects, "leak: a validation subject as target"
+        les_targets = [c for c in train if data[c]["gt"].any()]
+        assert not {data[c]["subject"] for c in targets + les_targets} & val_subjects, \
+            "leak: a validation subject as target"
         dst = Path(args.out_raw) / names[k]
         if dst.exists():
             shutil.rmtree(dst)
@@ -239,16 +288,22 @@ def main():
         subj, split_k, records, preview = dict(subjects), dict(splits[k]), {}, []
         split_k["train"] = list(split_k["train"])
         for i in range(args.n_syn):
-            t = targets[rng.integers(len(targets))]
+            # no extra random draw when the option is off, so the default reproduces earlier datasets
+            on_lesion = args.lesion_targets > 0 and bool(les_targets) and rng.random() < args.lesion_targets
+            pick = les_targets if on_lesion else targets
+            t = pick[rng.integers(len(pick))]
             img, lab, mode, placed = synth(data[t], bank, by_image, rng, centre, args)
             if not placed:
                 continue
+            assert not on_lesion or all(data[l["case"]]["subject"] != data[t]["subject"] for l in placed), \
+                "a lesion target got its own subject's lesion"
             c = f"syn{k}_{i:04d}_{t}"
             cv2.imwrite(str(dst / "imagesTr" / f"{c}_0000.png"), img)
             cv2.imwrite(str(dst / "labelsTr" / f"{c}.png"), lab.astype(np.uint8))
             subj[c] = data[t]["subject"]
             split_k["train"].append(c)
-            records[c] = dict(target=t, mode=mode, lesions=placed)
+            records[c] = dict(target=t, target_kind="lesion" if on_lesion else "healthy", mode=mode,
+                              lesions=placed)
             if len(preview) < 24:
                 preview.append((img, lab))
         new_splits = [dict(s) for s in splits]
@@ -272,9 +327,13 @@ def main():
         info["datasets"][names[k]] = dict(outer_fold=k, bank_lesions=len(bank),
                                           bank_subjects=sorted({b["subject"] for b in bank}),
                                           val_subjects=sorted(val_subjects), targets=len(targets),
+                                          lesion_targets=len(les_targets),
                                           synthetic=len(records), records=records)
+        n_on_les = sum(r["target_kind"] == "lesion" for r in records.values())
+        n_hard = sum(l["hard"] for r in records.values() for l in r["lesions"])
         print(f"{names[k]}: bank {len(bank)} lesions from {sorted({b['subject'] for b in bank})} "
-              f"(val {sorted(val_subjects)}), {len(records)} synthetic on {len(targets)} healthy eyes, "
+              f"(val {sorted(val_subjects)}), {len(records)} synthetic ({n_on_les} on lesion eyes; "
+              f"{n_hard}/{len(areas)} lesions in the hard zone), "
               f"lesions/image median {np.median(n_les):.0f}, pasted area px p10/50/90 "
               f"{np.percentile(areas, 10):.0f}/{np.median(areas):.0f}/{np.percentile(areas, 90):.0f}", flush=True)
     json.dump(info, open(Path(args.out_raw) / f"{args.name}_paste_info.json", "w"), indent=1)

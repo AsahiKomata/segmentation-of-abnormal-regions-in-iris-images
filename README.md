@@ -186,6 +186,18 @@ python scripts/lesion_paste.py --raw $nnUNet_raw/Dataset002_IrisTissueHealthy --
   --preprocessed $nnUNet_preprocessed --first-id 40 --name IrisPasteSeed100Fold --n-syn 200 --seed 100
 ```
 
+Harder synthetic images (`IrisPasteHardFold`, runs tagged `pastehard-`): half of them are made
+from lesion images of other training subjects (their own lesions and labels kept, pasted ones not
+over them), since an upstream classifier will pass only eyes with a lesion; half of the single
+pasted lesions go near the outer iris edge (limbus, eyelid margins and their shadows) or next to a
+specular reflection, where fold 4 misses most. Default options reproduce the earlier datasets.
+
+```bash
+python scripts/lesion_paste.py --raw $nnUNet_raw/Dataset002_IrisTissueHealthy --out-raw $nnUNet_raw \
+  --preprocessed $nnUNet_preprocessed --first-id 50 --name IrisPasteHardFold --n-syn 200 \
+  --lesion-targets 0.5 --hard-place 0.5
+```
+
 Errors as images: `scripts/nnunet_inspect.py` writes plain | outlined zooms of every false-positive,
 missed and hit region (texture visible under the outline) and `regions.csv`; keep its output local.
 `scripts/region_stats.py <inspect folder>` summarises its `regions.csv`: GT regions found by NIR

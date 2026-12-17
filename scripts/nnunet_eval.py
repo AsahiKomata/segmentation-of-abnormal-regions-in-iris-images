@@ -72,7 +72,7 @@ def setting_label(trainer_name, dataset_name=""):
     ``anom-`` in front for the datasets with the PatchCore anomaly-map channel"""
     prefix = "nnUNetTrainerWandbImages"
     tag = ("anommask-" if "AnomalyMask" in dataset_name else "anom-" if "Anomaly" in dataset_name
-           else "paste-" if "Paste" in dataset_name else "obs-" if "Obstruction" in dataset_name else "")
+           else "pastehard-" if "PasteHard" in dataset_name else "paste-" if "Paste" in dataset_name else "obs-" if "Obstruction" in dataset_name else "")
     seed = re.search(r"Seed(\d+)", dataset_name)  # lesion_paste.py --name IrisPasteSeed<N>Fold
     if seed:
         tag = tag[:-1] + f"-seed{seed.group(1)}-"
