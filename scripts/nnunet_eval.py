@@ -29,6 +29,11 @@ averages the validation probabilities (*.npz) of the main model and the listed m
 validation cases) and thresholds the mean at 0.5; the sweep uses the mean too. Ensemble runs are
 logged as separate W&B eval runs (``<setting>-ens<n>``), not into a training run.
 
+Restriction to a region: ``--restrict-mask DIR`` (or a folder name inside the raw dataset) sets
+predictions and probabilities to 0 outside ``DIR/<case>.png``, e.g. the iris without lids and pupil
+(``$nnUNet_raw/Dataset002_IrisTissueHealthy/iris_mask``, scripts/add_iris_mask.py). Only the
+prediction is cut; GT outside the region still counts (as missed). Runs get ``-inmask``.
+
 With several --trainer values, a comparison of the settings (per-fold Dice, mean over folds,
 pooled metrics, lesion regions found) is printed and logged to W&B as ``compare-<settings>``.
 Runs are named by setting (``tversky-100ep-fold0-...``, ``baseline-100ep-cv-summary``); training
@@ -48,6 +53,18 @@ MAX_IMAGES = 32  # healthy false-positive images shown per fold (worst first)
 VIEW = 320  # centre crop shown in W&B (crop_iris.py --half 160 -> 320x320 of real image)
 MIN_GT_PX = 0  # --min-gt-px: GT regions smaller than this are not counted as lesion regions
 TOL = 5.0  # --tolerance: boundary tolerance (px) of the normalized surface Dice
+RESTRICT = None  # --restrict-mask: folder of region masks; predictions outside are set to 0
+
+
+def region(raw, case):
+    """region mask of --restrict-mask for this case (None: no restriction)"""
+    if not RESTRICT:
+        return None
+    folder = RESTRICT if os.path.isdir(RESTRICT) else os.path.join(raw, RESTRICT)
+    m = cv2.imread(os.path.join(folder, f"{case}.png"), cv2.IMREAD_GRAYSCALE)
+    if m is None:
+        raise SystemExit(f"--restrict-mask: no {folder}/{case}.png")
+    return m > 0
 
 
 def setting_label(trainer_name, dataset_name=""):
@@ -163,6 +180,9 @@ def evaluate(bases, raw, subjects, fold):
     surf = np.zeros(4, np.int64)
     for case, pred in predictions(bases, fold):
         gt = cv2.imread(f"{raw}/labelsTr/{case}.png", cv2.IMREAD_GRAYSCALE) > 0
+        keep = region(raw, case)
+        if keep is not None:
+            pred = pred & keep
         img = cv2.imread(f"{raw}/imagesTr/{case}_0000.png", cv2.IMREAD_GRAYSCALE)
         a, b, c = int((pred & gt).sum()), int((pred & ~gt).sum()), int((~pred & gt).sum())
         lesion = bool(gt.any())
@@ -253,7 +273,8 @@ def run_eval(args, paths, wandb):
     summary = []
     src = "nnU-Net's own predictions" if len(paths(args.folds[0])[0]) == 1 else \
         f"mean probability of {len(paths(args.folds[0])[0])} models"
-    print(f"== evaluation of {args.label} (threshold 0.5, {src}; NSD tolerance {TOL:g} px)")
+    print(f"== evaluation of {args.label} (threshold 0.5, {src}; NSD tolerance {TOL:g} px"
+          + (f"; predictions cut to {RESTRICT}" if RESTRICT else "") + ")")
     for fold in args.folds:
         bases, raw = paths(fold)
         if not has_preds(bases, fold):
@@ -265,7 +286,8 @@ def run_eval(args, paths, wandb):
         summary.append(m)
         print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items()})
         if wandb:
-            log_fold(wandb, args, bases[0] if len(bases) == 1 else None, fold, m, rows)
+            # ensemble / restricted predictions: own eval run, not the training run's eval/ metrics
+            log_fold(wandb, args, bases[0] if len(bases) == 1 and not RESTRICT else None, fold, m, rows)
     if not summary:
         return None
     pooled = ratio(2 * all_tp, 2 * all_tp + all_fp + all_fn)
@@ -303,6 +325,9 @@ def fold_counts(bases, raw, fold):
     """per threshold: pooled TP/FP/FN over lesion images, #healthy with any FP, #healthy, FP px"""
     out = {t: dict(tp=0, fp=0, fn=0, h_any=0, h_n=0, h_px=0) for t in THRESHOLDS}
     for case, prob in probabilities(bases, fold):
+        keep = region(raw, case)
+        if keep is not None:
+            prob = prob * keep
         gt = cv2.imread(f"{raw}/labelsTr/{case}.png", cv2.IMREAD_GRAYSCALE) > 0
         for t in THRESHOLDS:
             pred, c = prob >= t, out[t]
@@ -436,9 +461,12 @@ def main():
     ap.add_argument("--ensemble", nargs="+", default=[], metavar="DATASET:TRAINER",
                     help="average the validation probabilities with these models (dataset may hold {fold}); "
                          "needs --npz predictions of every model")
+    ap.add_argument("--restrict-mask", default=None, metavar="DIR",
+                    help="set predictions to 0 outside DIR/<case>.png (or <raw>/DIR), e.g. "
+                         "$nnUNet_raw/Dataset002_IrisTissueHealthy/iris_mask; GT outside still counts")
     args = ap.parse_args()
-    global MIN_GT_PX, TOL
-    MIN_GT_PX, TOL = args.min_gt_px, args.tolerance
+    global MIN_GT_PX, TOL, RESTRICT
+    MIN_GT_PX, TOL, RESTRICT = args.min_gt_px, args.tolerance, args.restrict_mask
     trainers, group = args.trainer, args.group
 
     def ds(fold):  # --dataset may hold {fold}: one dataset per outer fold (patchcore_channel.py)
@@ -471,6 +499,8 @@ def main():
         args.trainer, args.label = t, setting_label(t, args.dataset) + (f"-gt{MIN_GT_PX}px" if MIN_GT_PX else "")
         if extra:
             args.label += f"-ens{1 + len(extra)}"
+        if RESTRICT:
+            args.label += "-inmask"
         args.group = group or f"nnunet-{args.configuration}-{setting_label('', args.dataset)}{t}"
         r = run_eval(args, make_paths(t), wandb)
         if r:

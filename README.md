@@ -205,6 +205,17 @@ predicted and GT contour pixels within `--tolerance` px (default 5) of the other
 annotations were drawn with a pen about 10 px wide, so 5 px is half a stroke; NSD is reported next
 to the pixel Dice, not instead of it.
 
+Post-processing inside the iris: `--restrict-mask` sets predictions to 0 outside the iris mask
+(iris without lids and pupil), with no extra training; GT outside the mask still counts as missed
+(1.7 % of the Tissue lesion pixels, 3 of 133 regions lie entirely outside). Runs get `-inmask`.
+This is chosen after seeing the false positives on lids and sclera, so report it as exploratory.
+
+```bash
+python scripts/nnunet_eval.py --dataset 'Dataset03{fold}_IrisPasteFold{fold}' \
+  --trainer nnUNetTrainerWandbImagesTversky_100epochs \
+  --restrict-mask $nnUNet_raw/Dataset002_IrisTissueHealthy/iris_mask
+```
+
 ### Obstruction category (separate dataset, not mixed with Tissue)
 
 Same pipeline on `Obstruction_GT` (223 images, 31 subjects; lesions about 5x larger than Tissue,
