@@ -252,6 +252,28 @@ python scripts/to_nnunet.py --crops outputs/crop512_obstruction_zerofix --crops 
   --id 6 --name IrisObstructionHealthyZeroFix --raw $nnUNet_raw --preprocessed $nnUNet_preprocessed --folds 5
 ```
 
+### Classical baselines (no learning)
+
+`scripts/classical_baseline.py` thresholds dark pixels inside `iris_mask` and scores them like
+`nnunet_eval.py` (pooled over lesion images; healthy images only in the false-positive rate):
+Otsu per image, and a robust z-score against the whole iris (`zg`) or the local background (`zl`)
+with a minimum blob size; `(k, min_area)` is picked leave-one-fold-out. Tissue, 5 folds:
+
+| method | Dice | recall | precision | NSD | regions found | healthy FP |
+|---|---|---|---|---|---|---|
+| Otsu | 0.119 | 0.978 | 0.063 | 0.053 | 127/133 | 100 % |
+| `zg`, leave-one-fold-out (k 2, area >= 10) | 0.570 | 0.445 | 0.793 | 0.550 | 84/133 | 45.5 % |
+| `zg`, k 2, area >= 150 (exploratory) | 0.556 | 0.418 | 0.830 | 0.495 | 50/133 | 18.4 % |
+| `zl`, leave-one-fold-out | 0.086 | 0.046 | 0.681 | 0.258 | 54/133 | 26.3 % |
+
+The earlier figure 0.480 for `zg` area >= 150 also counted the false-positive pixels on healthy
+images in the Dice; the table uses the same definition as `nnunet_eval.py`.
+
+```bash
+python scripts/classical_baseline.py --raw nnunet/raw/Dataset002_IrisTissueHealthy --fixed 2 150 \
+  --hist outputs/classical/hist_D.png
+```
+
 ### Analysis region: iris without eyelids, pupil removed as a fitted ellipse
 
 `make_iris_roi.py` also writes `iris_open/`: the limbus circle minus the eyelid caps (convex-hull
